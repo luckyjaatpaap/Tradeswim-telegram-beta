@@ -346,16 +346,13 @@ class MarketDataFeed:
 
         total = long_usd + short_usd
         flow_ratio = (long_usd / total) if total > 0 else 0.5
-        if top_long_pct is not None:
-            combined = 0.55 * flow_ratio + 0.45 * (top_long_pct / 100.0)
-        else:
-            combined = flow_ratio
 
-        if total == 0 and top_long_pct is None:
+        # Live Buy vs Sell orderflow ke hisab se exact honest bias (no artificial long skew)
+        if total == 0:
             net_bias = "NEUTRAL"
-        elif combined >= 0.54:
+        elif flow_ratio >= 0.55:
             net_bias = "BULLISH"
-        elif combined <= 0.46:
+        elif flow_ratio <= 0.45:
             net_bias = "BEARISH"
         else:
             net_bias = "NEUTRAL"

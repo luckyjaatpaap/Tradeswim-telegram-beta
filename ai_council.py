@@ -1,13 +1,17 @@
 import json
+import os
 import re
 import aiohttp
 from config import GEMINI_API_KEY, GROQ_API_KEY
 
-FALLBACK_MODELS = [
-    "gemini-3-flash-preview",
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+# Proven stable free-tier models sabse pehle try honge
+PRIORITY_MODELS = [
     "gemini-2.5-flash",
-    "gemini-2.5-pro",
     "gemini-2.0-flash",
+    "gemini-flash-latest",
+    "gemini-2.5-pro",
 ]
 
 _cached_working_model = None
@@ -27,48 +31,32 @@ def _extract_json(text: str) -> dict:
     return json.loads(cleaned)
 
 
-def _model_priority(name: str) -> tuple:
-    """Latest active Gemini Flash model ko sabse upar rakhta hai."""
-    m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
-    ver = float(m.group(1)) if m else 0.0
-    is_flash = 1 if "flash" in name else 0
-    not_lite = 1 if "lite" not in name else 0
-    not_exp = 1 if "exp" not in name else 0
-    return (is_flash, ver, not_lite, not_exp)
-
-
 async def _discover_models(session: aiohttp.ClientSession) -> list:
-    """Google API se live check karta hai ki is key par kaunse models active hain."""
     global _discovered_models
-    if _discovered_models:
+    if _discovered_models or GEMINI_API_KEY.startswith("AQ."):
         return _discovered_models
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
-    skip_words = ("embedding", "tts", "image", "audio", "veo", "imagen", "robotics", "aqa", "learnlm")
+    skip_words = (
+        "embedding", "tts", "image", "audio", "veo", "imagen",
+        "robotics", "aqa", "learnlm", "agent", "lite", "exp",
+    )
     try:
-        async with session.get(url, timeout=15) as resp:
+        async with session.get(url, timeout=12) as resp:
             if resp.status == 200:
                 data = await resp.json()
                 valid = []
                 for m in data.get("models", []):
-                    methods = m.get("supportedGenerationMethods", [])
-                    if "generateContent" not in methods:
+                    if "generateContent" not in m.get("supportedGenerationMethods", []):
                         continue
                     short_name = m.get("name", "").replace("models/", "")
                     low = short_name.lower()
-                    if "gemini" not in low or any(w in low for w in skip_words):
-                        continue
-                    valid.append(short_name)
-
-                if valid:
-                    valid.sort(key=_model_priority, reverse=True)
-                    _discovered_models = valid[:8]
-                    print(f"[Gemini Auto-Discovered Models] {_discovered_models}")
-                    return _discovered_models
+                    if "gemini" in low and not any(w in low for w in skip_words):
+                        valid.append(short_name)
+                _discovered_models = valid[:6]
     except Exception as e:
         print(f"[Gemini Discovery Warning] {_mask_secret(e)}")
-
-    return FALLBACK_MODELS
+    return _discovered_models
 
 
 async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
@@ -86,35 +74,75 @@ async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
     if _cached_working_model:
         candidates.append(_cached_working_model)
 
-    discovered = await _discover_models(session)
-    for m in discovered + FALLBACK_MODELS:
+    for m in PRIORITY_MODELS:
         if m not in candidates:
             candidates.append(m)
 
-    base = (
-        "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent"
+    discovered = await _discover_models(session)
+    for m in discovered:
+        if m not in candidates:
+            candidates.append(m)
+
+    endpoints = (
+        [
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        ]
         if GEMINI_API_KEY.startswith("AQ.")
-        else "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        else [
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        ]
     )
 
-    last_err = "Koi active Gemini model nahi mila"
-    for model in candidates:
-        url = f"{base.format(model=model)}?key={GEMINI_API_KEY}"
-        try:
-            async with session.post(url, json=payload, timeout=25) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    _cached_working_model = model
-                    return data["candidates"][0]["content"]["parts"][0]["text"]
-                body = await resp.text()
-                last_err = f"{model} HTTP {resp.status}: {body[:140]}"
-                if resp.status in (401, 403):
-                    break
-        except Exception as e:
-            last_err = _mask_secret(e)
+    first_err = None
+    last_err = "Koi Gemini model respond nahi kar raha"
+
+    for base in endpoints:
+        for model in candidates:
+            url = f"{base.format(model=model)}?key={GEMINI_API_KEY}"
+            try:
+                async with session.post(url, json=payload, timeout=25) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        _cached_working_model = model
+                        print(f"[Gemini OK] Model active: {model}")
+                        return data["candidates"][0]["content"]["parts"][0]["text"]
+                    body = await resp.text()
+                    err_txt = f"{model} HTTP {resp.status}: {body[:140]}"
+                    if not first_err:
+                        first_err = err_txt
+                    last_err = err_txt
+            except Exception as e:
+                last_err = _mask_secret(e)
 
     _cached_working_model = None
-    raise RuntimeError(f"Gemini failed -> {_mask_secret(last_err)}")
+    raise RuntimeError(f"Gemini failed -> {_mask_secret(first_err or last_err)}")
+
+
+async def _call_openrouter(session: aiohttp.ClientSession, prompt: str) -> str:
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    free_models = [
+        "meta-llama/llama-3.3-70b-instruct:free",
+        "google/gemma-3-27b-it:free",
+        "deepseek/deepseek-r1-0528:free",
+    ]
+    last_err = "OpenRouter failed"
+    for model in free_models:
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.2,
+        }
+        async with session.post(url, headers=headers, json=payload, timeout=25) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                return data["choices"][0]["message"]["content"]
+            last_err = f"{model} HTTP {resp.status}"
+    raise RuntimeError(last_err)
 
 
 async def _call_groq(session: aiohttp.ClientSession, prompt: str) -> str:
@@ -137,6 +165,12 @@ async def ask_ai_json(session: aiohttp.ClientSession, prompt: str) -> dict:
     if GEMINI_API_KEY:
         try:
             return _extract_json(await _call_gemini(session, prompt))
+        except Exception as e:
+            errors.append(_mask_secret(e))
+
+    if OPENROUTER_API_KEY:
+        try:
+            return _extract_json(await _call_openrouter(session, prompt))
         except Exception as e:
             errors.append(_mask_secret(e))
 

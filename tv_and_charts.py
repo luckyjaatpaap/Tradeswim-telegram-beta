@@ -98,7 +98,7 @@ def render_trade_chart(
     quant: dict = None,
     timeframe: str = "15m",
 ) -> bytes:
-    """HD Mobile-Friendly TradingView Dark Chart + Volume + EMA 20/50 + Live Price Tag."""
+    """HD TradingView Dark Chart + Volume + EMA20 & EMA50 + Zero-Overlap Right Axis."""
     W, H = 1200, 720
     img = Image.new("RGB", (W, H), "#131722")
     draw = ImageDraw.Draw(img)
@@ -113,8 +113,6 @@ def render_trade_chart(
     closes_all = [c["c"] for c in candles]
     ema20_all = calc_ema(closes_all, 20)
     ema50_all = calc_ema(closes_all, 50)
-    ema20 = ema20_all[-len(view):] if len(ema20_all) >= len(view) else []
-    ema50 = ema50_all[-len(view):] if len(ema50_all) >= len(view) else []
     live_rsi = quant["rsi_15m"] if quant else calc_rsi(closes_all, 14)
 
     # Price bounds
@@ -132,7 +130,6 @@ def render_trade_chart(
     p_max += pad
     p_min -= pad
 
-    # Layout zones
     left, top, right, price_bottom = 28, 108, 1020, 560
     vol_top, vol_bottom = 572, 665
     chart_w = right - left
@@ -141,14 +138,24 @@ def render_trade_chart(
     def py(price: float) -> int:
         return int(top + (p_max - price) / (p_max - p_min) * chart_h)
 
-    # Horizontal grid + clean right price axis
+    last_px = view[-1]["c"]
+    cur_y = py(last_px)
+
+    # Active pill Y-positions collect karo taaki grey axis labels overlap na hon
+    pill_ys = [cur_y]
+    if signal:
+        for k in ("entry", "stop_loss", "tp1", "tp2", "tp3"):
+            if signal.get(k):
+                pill_ys.append(py(float(signal[k])))
+
+    # Horizontal grid + clean non-overlapping right price axis
     for i in range(6):
         y = top + int(chart_h * i / 5)
         draw.line([(left, y), (right, y)], fill="#1e222d", width=1)
-        p_val = p_max - (p_max - p_min) * i / 5
-        draw.text((right + 12, y - 10), fmt_price(p_val), fill="#9598a1", font=f_axis)
+        if not any(abs(y - py_val) < 26 for py_val in pill_ys):
+            p_val = p_max - (p_max - p_min) * i / 5
+            draw.text((right + 12, y - 10), fmt_price(p_val), fill="#9598a1", font=f_axis)
 
-    # Vertical grid separator for price axis
     draw.line([(right, top), (right, vol_bottom)], fill="#2a2e39", width=2)
     draw.line([(left, vol_top - 6), (right, vol_top - 6)], fill="#1e222d", width=1)
 
@@ -159,7 +166,6 @@ def render_trade_chart(
     draw.rounded_rectangle([(24, 22), (185, 68)], radius=8, fill=badge_col)
     draw.text((42, 33), side_txt, fill="#ffffff", font=f_badge)
 
-    last_px = view[-1]["c"]
     first_px = view[0]["o"]
     pct_chg = ((last_px - first_px) / first_px * 100.0) if first_px else 0.0
     chg_col = "#26a69a" if pct_chg >= 0 else "#ef5350"
@@ -176,7 +182,7 @@ def render_trade_chart(
     draw.text((755, 56), "EMA20", fill="#f2c94c", font=f_sub)
     draw.text((835, 56), "EMA50", fill="#2962ff", font=f_sub)
 
-    # Volume Histogram (Bottom Panel)
+    # Volume Histogram & Candlesticks
     max_vol = max((c["v"] for c in view), default=1.0) or 1.0
     step_x = chart_w / len(view)
     candle_w = max(6, int(step_x * 0.64))
@@ -185,7 +191,6 @@ def render_trade_chart(
         cx = int(left + i * step_x + step_x / 2)
         is_up = c["c"] >= c["o"]
 
-        # Volume bar
         vh = max(2, int((c["v"] / max_vol) * (vol_bottom - vol_top)))
         vcol = "#1b4d47" if is_up else "#522327"
         draw.rectangle(
@@ -193,7 +198,6 @@ def render_trade_chart(
             fill=vcol,
         )
 
-        # Candlestick
         col = "#26a69a" if is_up else "#ef5350"
         draw.line([(cx, py(c["h"])), (cx, py(c["l"]))], fill=col, width=2)
         y1, y2 = py(c["o"]), py(c["c"])
@@ -204,24 +208,27 @@ def render_trade_chart(
             fill=col,
         )
 
-    # EMA 20 (Yellow) & EMA 50 (Blue)
-    for series, col in ((ema20, "#f2c94c"), (ema50, "#2962ff")):
-        if len(series) == len(view):
+    # EMA 20 (Yellow) & EMA 50 (Blue) — Right-aligned so 100-candle OKX feed par bhi draw ho
+    for series_all, col in ((ema20_all, "#f2c94c"), (ema50_all, "#2962ff")):
+        if len(series_all) >= 2:
+            n = min(len(series_all), len(view))
+            seg = series_all[-n:]
+            offset = len(view) - n
             pts = [
-                (int(left + i * step_x + step_x / 2), py(v))
-                for i, v in enumerate(series)
+                (int(left + (offset + i) * step_x + step_x / 2), py(v))
+                for i, v in enumerate(seg)
             ]
             draw.line(pts, fill=col, width=3)
 
     # Live Current Price Dashed Line + Right Axis Pill
-    cur_y = py(last_px)
     cur_col = "#26a69a" if view[-1]["c"] >= view[-1]["o"] else "#ef5350"
     for x in range(left, right, 12):
         draw.line([(x, cur_y), (min(x + 6, right), cur_y)], fill=cur_col, width=1)
-    draw.rounded_rectangle([(right + 4, cur_y - 14), (W - 8, cur_y + 14)], radius=5, fill=cur_col)
-    draw.text((right + 12, cur_y - 10), fmt_price(last_px), fill="#ffffff", font=f_tag)
+    if not signal:
+        draw.rounded_rectangle([(right + 4, cur_y - 14), (W - 8, cur_y + 14)], radius=5, fill=cur_col)
+        draw.text((right + 12, cur_y - 10), fmt_price(last_px), fill="#ffffff", font=f_tag)
 
-    # Trade Entry / SL / TP Levels (jab AI signal active ho)
+    # Trade Entry / SL / TP Levels
     if signal:
         levels = [
             ("ENTRY", signal.get("entry"), "#2962ff"),
@@ -239,7 +246,6 @@ def render_trade_chart(
             draw.rounded_rectangle([(right + 4, y - 14), (W - 8, y + 14)], radius=5, fill=col)
             draw.text((right + 10, y - 10), f"{lbl} {fmt_price(val)}", fill="#0b0e14", font=f_tag)
 
-    # Footer
     draw.text(
         (28, 682),
         "AI Hybrid Sniper  •  $1,000 Paper Engine  •  Real-Time Market Feed",
@@ -284,53 +290,4 @@ def render_pnl_card(trade: dict, new_balance: float, reason: str, pnl_usd: float
     sign = "+" if pnl_usd >= 0 else ""
     margin = max(trade.get("margin", 1.0), 1.0)
     roi_pct = (pnl_usd / margin) * 100
-    draw.text((45, 125), f"{sign}${pnl_usd:,.2f}", fill=accent, font=f_huge)
-    draw.text((45, 212), f"ROI on Margin: {sign}{roi_pct:.1f}%   |   {reason}", fill="#cfd8dc", font=f_med)
-
-    draw.rounded_rectangle([(45, 272), (915, 445)], radius=14, fill=sub_bg)
-    cols = [
-        ("Entry Price", fmt_price(trade["entry"])),
-        ("Exit Price", fmt_price(trade.get("last_exit_price", trade["entry"]))),
-        ("Fees + Slippage", f"-${trade.get('fees_paid', 0.0):.2f}"),
-        ("Updated Wallet", f"${new_balance:,.2f}"),
-    ]
-    for idx, (k, v) in enumerate(cols):
-        cx = 75 + idx * 212
-        draw.text((cx, 308), k, fill="#90a4ae", font=f_small)
-        draw.text((cx, 346), v, fill="#ffffff", font=f_med)
-
-    draw.text((45, 472), "AI Hybrid Sniper  •  30-Day Real-Market Paper Challenge", fill="#607d8b", font=f_small)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    return buf.getvalue()
-
-
-def generate_tone_wav(kind: str) -> bytes:
-    """Profit, Loss aur Error ke liye 3 alag audio tunes."""
-    sample_rate = 16000
-    if kind == "profit":
-        notes = [(523.25, 0.14), (659.25, 0.14), (783.99, 0.14), (1046.50, 0.30)]
-    elif kind == "loss":
-        notes = [(329.63, 0.25), (0, 0.05), (261.63, 0.38)]
-    else:
-        notes = [(880.0, 0.12), (0, 0.08), (880.0, 0.12), (0, 0.08), (880.0, 0.18)]
-
-    frames = bytearray()
-    for freq, dur in notes:
-        n_samples = int(sample_rate * dur)
-        for i in range(n_samples):
-            if freq == 0:
-                val = 0
-            else:
-                env = min(1.0, (n_samples - i) / (sample_rate * 0.03))
-                val = int(16000 * env * math.sin(2 * math.pi * freq * i / sample_rate))
-            frames.extend(struct.pack("<h", val))
-
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        wf.writeframes(bytes(frames))
-    return buf.getvalue()
+    draw.text((45,

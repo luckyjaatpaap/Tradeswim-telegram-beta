@@ -3,11 +3,15 @@ import re
 import aiohttp
 from config import GEMINI_API_KEY, GROQ_API_KEY
 
-GEMINI_MODELS = [
+FALLBACK_MODELS = [
+    "gemini-3-flash-preview",
     "gemini-2.5-flash",
+    "gemini-2.5-pro",
     "gemini-2.0-flash",
-    "gemini-2.5-flash-lite",
 ]
+
+_cached_working_model = None
+_discovered_models = []
 
 
 def _mask_secret(text: str) -> str:
@@ -23,11 +27,53 @@ def _extract_json(text: str) -> dict:
     return json.loads(cleaned)
 
 
+def _model_priority(name: str) -> tuple:
+    """Latest active Gemini Flash model ko sabse upar rakhta hai."""
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+    ver = float(m.group(1)) if m else 0.0
+    is_flash = 1 if "flash" in name else 0
+    not_lite = 1 if "lite" not in name else 0
+    not_exp = 1 if "exp" not in name else 0
+    return (is_flash, ver, not_lite, not_exp)
+
+
+async def _discover_models(session: aiohttp.ClientSession) -> list:
+    """Google API se live check karta hai ki is key par kaunse models active hain."""
+    global _discovered_models
+    if _discovered_models:
+        return _discovered_models
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+    skip_words = ("embedding", "tts", "image", "audio", "veo", "imagen", "robotics", "aqa", "learnlm")
+    try:
+        async with session.get(url, timeout=15) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                valid = []
+                for m in data.get("models", []):
+                    methods = m.get("supportedGenerationMethods", [])
+                    if "generateContent" not in methods:
+                        continue
+                    short_name = m.get("name", "").replace("models/", "")
+                    low = short_name.lower()
+                    if "gemini" not in low or any(w in low for w in skip_words):
+                        continue
+                    valid.append(short_name)
+
+                if valid:
+                    valid.sort(key=_model_priority, reverse=True)
+                    _discovered_models = valid[:8]
+                    print(f"[Gemini Auto-Discovered Models] {_discovered_models}")
+                    return _discovered_models
+    except Exception as e:
+        print(f"[Gemini Discovery Warning] {_mask_secret(e)}")
+
+    return FALLBACK_MODELS
+
+
 async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
-    """
-    AI Studio keys (AIza...) aur Vertex AI Express keys (AQ....) dono ko
-    auto-detect karke sahi endpoint aur working model par call karta hai.
-    """
+    global _cached_working_model
+
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -36,35 +82,38 @@ async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
         },
     }
 
-    is_vertex_key = GEMINI_API_KEY.startswith("AQ.")
-    endpoints = (
-        [
-            "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent",
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-        ]
-        if is_vertex_key
-        else [
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent",
-        ]
+    candidates = []
+    if _cached_working_model:
+        candidates.append(_cached_working_model)
+
+    discovered = await _discover_models(session)
+    for m in discovered + FALLBACK_MODELS:
+        if m not in candidates:
+            candidates.append(m)
+
+    base = (
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent"
+        if GEMINI_API_KEY.startswith("AQ.")
+        else "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     )
 
-    last_err = "No Gemini model responded"
-    for base in endpoints:
-        for model in GEMINI_MODELS:
-            url = f"{base.format(model=model)}?key={GEMINI_API_KEY}"
-            try:
-                async with session.post(url, json=payload, timeout=25) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        return data["candidates"][0]["content"]["parts"][0]["text"]
-                    body = await resp.text()
-                    last_err = f"{model} HTTP {resp.status}: {body[:140]}"
-                    if resp.status in (401, 403):
-                        break  # Is endpoint par auth fail, agla endpoint try karo
-            except Exception as e:
-                last_err = _mask_secret(e)
+    last_err = "Koi active Gemini model nahi mila"
+    for model in candidates:
+        url = f"{base.format(model=model)}?key={GEMINI_API_KEY}"
+        try:
+            async with session.post(url, json=payload, timeout=25) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    _cached_working_model = model
+                    return data["candidates"][0]["content"]["parts"][0]["text"]
+                body = await resp.text()
+                last_err = f"{model} HTTP {resp.status}: {body[:140]}"
+                if resp.status in (401, 403):
+                    break
+        except Exception as e:
+            last_err = _mask_secret(e)
 
+    _cached_working_model = None
     raise RuntimeError(f"Gemini failed -> {_mask_secret(last_err)}")
 
 

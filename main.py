@@ -778,12 +778,13 @@ async def telegram_ui_loop(session: aiohttp.ClientSession):
             for upd in data.get("result", []):
                 last_update_id = upd["update_id"]
                 if "callback_query" in upd:
-                    await handle_callback(session, upd["callback_query"])
+                    asyncio.create_task(handle_callback(session, upd["callback_query"]))
                 elif "message" in upd:
-                    await handle_text_command(session, upd["message"])
+                    asyncio.create_task(handle_text_command(session, upd["message"]))
         except Exception as e:
             print(f"[Telegram UI Loop Warning] {e}")
             await asyncio.sleep(3)
+
 
 
 async def market_scanner_loop(session: aiohttp.ClientSession):

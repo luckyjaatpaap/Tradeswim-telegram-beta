@@ -1,8 +1,13 @@
+import asyncio
 import gc
+import json
 import time
 import aiohttp
 from datetime import datetime, timezone
 from config import WATCHLIST, HL_INFO_URL, HL_LEADERBOARD_URL, DANGER_UTC_WINDOWS
+
+BINANCE_DATA_URL = "https://data-api.binance.vision/api/v3"
+OKX_CANDLE_URL = "https://www.okx.com/api/v5/market/candles"
 
 INTERVAL_MS = {
     "5m": 5 * 60 * 1000,
@@ -11,12 +16,28 @@ INTERVAL_MS = {
     "4h": 4 * 60 * 60 * 1000,
 }
 
+OKX_BAR_MAP = {
+    "5m": "5m",
+    "15m": "15m",
+    "1h": "1H",
+    "4h": "4H",
+}
+
 
 class MarketDataFeed:
     def __init__(self):
         self.top_whales = []
         self.last_whale_refresh = 0
-        self.prev_oi = {}  # OI change % track karne ke liye
+        self.whale_bias_cache = None
+        self.last_whale_bias_fetch = 0
+        self.funding_cache = {}
+        self.last_funding_fetch = 0
+        self.prev_oi = {}
+
+        # Hyperliquid rate-limit shield (calls ko smooth space karta hai)
+        self._hl_lock = asyncio.Lock()
+        self._last_hl_call = 0.0
+        self._min_hl_gap = 0.85
 
     def is_danger_window(self) -> bool:
         """Feature #5: High-impact US macro/NY open window check."""
@@ -27,64 +48,166 @@ class MarketDataFeed:
                 return True
         return False
 
-    async def _post_info(self, session: aiohttp.ClientSession, payload: dict):
-        async with session.post(HL_INFO_URL, json=payload, timeout=15) as resp:
+    async def _post_info(self, session: aiohttp.ClientSession, payload: dict, retries: int = 3):
+        """Rate-limit safe Hyperliquid POST call with automatic 429 retry."""
+        for attempt in range(retries):
+            async with self._hl_lock:
+                wait = self._min_hl_gap - (time.time() - self._last_hl_call)
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._last_hl_call = time.time()
+
+            async with session.post(HL_INFO_URL, json=payload, timeout=15) as resp:
+                if resp.status == 429:
+                    await asyncio.sleep(2.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                return await resp.json()
+
+        raise RuntimeError("Hyperliquid 429 limit hit after retries")
+
+    async def _fetch_binance_snapshot_fallback(self, session: aiohttp.ClientSession) -> dict:
+        """Agar Hyperliquid temporarily 429 de, toh Binance Data Vision se live prices."""
+        symbols = json.dumps([f"{c}USDT" for c in WATCHLIST], separators=(",", ":"))
+        url = f"{BINANCE_DATA_URL}/ticker/24hr"
+        async with session.get(url, params={"symbols": symbols}, timeout=15) as resp:
             resp.raise_for_status()
-            return await resp.json()
-
-    async def fetch_market_snapshot(self, session: aiohttp.ClientSession) -> dict:
-        """Ek call mein 5 coins ka live price, OI, volume aur cross-exchange funding."""
-        meta_ctx = await self._post_info(session, {"type": "metaAndAssetCtxs"})
-        pred_fund = await self._post_info(session, {"type": "predictedFundings"})
-
-        universe = meta_ctx[0]["universe"]
-        ctxs = meta_ctx[1]
-
-        # Cross-exchange funding map (HlPerp, BinPerp, BybitPerp)
-        funding_map = {}
-        for item in pred_fund:
-            coin_name, venues = item[0], item[1]
-            if coin_name in WATCHLIST:
-                funding_map[coin_name] = {}
-                for venue_name, venue_data in venues:
-                    if venue_data and "fundingRate" in venue_data:
-                        funding_map[coin_name][venue_name] = float(venue_data["fundingRate"])
+            rows = await resp.json()
 
         snapshot = {}
-        for idx, meta in enumerate(universe):
-            coin = meta["name"]
+        for r in rows:
+            coin = r["symbol"].replace("USDT", "")
             if coin not in WATCHLIST:
                 continue
-
-            ctx = ctxs[idx]
-            mark_px = float(ctx["markPx"])
-            prev_px = float(ctx["prevDayPx"])
-            oi_coins = float(ctx["openInterest"])
-            oi_usd = oi_coins * mark_px
-            funding_hr = float(ctx["funding"])
-
-            # OI % delta since previous scan
-            old_oi = self.prev_oi.get(coin, oi_usd)
-            oi_change_pct = ((oi_usd - old_oi) / old_oi * 100.0) if old_oi > 0 else 0.0
-            self.prev_oi[coin] = oi_usd
-
             snapshot[coin] = {
-                "price": mark_px,
-                "change_24h_pct": ((mark_px - prev_px) / prev_px * 100.0) if prev_px > 0 else 0.0,
-                "oi_usd": round(oi_usd, 2),
-                "oi_change_pct": round(oi_change_pct, 3),
-                "vol_24h_usd": round(float(ctx["dayNtlVlm"]), 2),
-                "funding_hourly": funding_hr,
-                "funding_apr_pct": round(funding_hr * 24 * 365 * 100, 2),
-                "cross_funding": funding_map.get(coin, {}),
-                "premium_pct": round(float(ctx.get("premium", 0.0)) * 100, 4),
+                "price": float(r["lastPrice"]),
+                "change_24h_pct": round(float(r["priceChangePercent"]), 2),
+                "oi_usd": 0.0,
+                "oi_change_pct": 0.0,
+                "vol_24h_usd": round(float(r["quoteVolume"]), 2),
+                "funding_hourly": 0.0,
+                "funding_apr_pct": 0.0,
+                "cross_funding": {},
+                "premium_pct": 0.0,
             }
         return snapshot
+
+    async def fetch_market_snapshot(self, session: aiohttp.ClientSession) -> dict:
+        """Live price, OI, volume aur cross-exchange funding (with automatic Binance backup)."""
+        try:
+            meta_ctx = await self._post_info(session, {"type": "metaAndAssetCtxs"})
+
+            # Cross-exchange funding har 10 min mein sirf 1 baar refresh karo
+            now = time.time()
+            if not self.funding_cache or (now - self.last_funding_fetch) > 600:
+                try:
+                    pred_fund = await self._post_info(session, {"type": "predictedFundings"}, retries=2)
+                    fmap = {}
+                    for item in pred_fund:
+                        coin_name, venues = item[0], item[1]
+                        if coin_name in WATCHLIST:
+                            fmap[coin_name] = {}
+                            for venue_name, venue_data in venues:
+                                if venue_data and "fundingRate" in venue_data:
+                                    fmap[coin_name][venue_name] = float(venue_data["fundingRate"])
+                    self.funding_cache = fmap
+                    self.last_funding_fetch = now
+                except Exception:
+                    pass
+
+            universe = meta_ctx[0]["universe"]
+            ctxs = meta_ctx[1]
+            snapshot = {}
+
+            for idx, meta in enumerate(universe):
+                coin = meta["name"]
+                if coin not in WATCHLIST:
+                    continue
+
+                ctx = ctxs[idx]
+                mark_px = float(ctx["markPx"])
+                prev_px = float(ctx["prevDayPx"])
+                oi_coins = float(ctx["openInterest"])
+                oi_usd = oi_coins * mark_px
+                funding_hr = float(ctx["funding"])
+
+                old_oi = self.prev_oi.get(coin, oi_usd)
+                oi_change_pct = ((oi_usd - old_oi) / old_oi * 100.0) if old_oi > 0 else 0.0
+                self.prev_oi[coin] = oi_usd
+
+                snapshot[coin] = {
+                    "price": mark_px,
+                    "change_24h_pct": ((mark_px - prev_px) / prev_px * 100.0) if prev_px > 0 else 0.0,
+                    "oi_usd": round(oi_usd, 2),
+                    "oi_change_pct": round(oi_change_pct, 3),
+                    "vol_24h_usd": round(float(ctx["dayNtlVlm"]), 2),
+                    "funding_hourly": funding_hr,
+                    "funding_apr_pct": round(funding_hr * 24 * 365 * 100, 2),
+                    "cross_funding": self.funding_cache.get(coin, {}),
+                    "premium_pct": round(float(ctx.get("premium", 0.0)) * 100, 4),
+                }
+            return snapshot
+        except Exception as e:
+            print(f"[Hyperliquid Snapshot Fallback -> Binance] {e}")
+            return await self._fetch_binance_snapshot_fallback(session)
 
     async def fetch_candles(
         self, session: aiohttp.ClientSession, coin: str, interval: str = "15m", limit: int = 120
     ) -> list:
-        """Real-time OHLCV candles from Hyperliquid."""
+        """
+        Primary: Binance Data Vision (zero geo-block, high limit, TradingView exact match).
+        Fallback 1: OKX Public API | Fallback 2: Hyperliquid.
+        """
+        # 1. Binance Data Vision
+        try:
+            url = f"{BINANCE_DATA_URL}/klines"
+            params = {"symbol": f"{coin}USDT", "interval": interval, "limit": limit}
+            async with session.get(url, params=params, timeout=12) as resp:
+                if resp.status == 200:
+                    raw = await resp.json()
+                    if raw:
+                        return [
+                            {
+                                "t": int(c[0]),
+                                "o": float(c[1]),
+                                "h": float(c[2]),
+                                "l": float(c[3]),
+                                "c": float(c[4]),
+                                "v": float(c[5]),
+                            }
+                            for c in raw
+                        ]
+        except Exception:
+            pass
+
+        # 2. OKX Fallback
+        try:
+            params = {
+                "instId": f"{coin}-USDT",
+                "bar": OKX_BAR_MAP.get(interval, "15m"),
+                "limit": str(min(limit, 100)),
+            }
+            async with session.get(OKX_CANDLE_URL, params=params, timeout=12) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    rows = data.get("data", [])
+                    if rows:
+                        rows.reverse()
+                        return [
+                            {
+                                "t": int(c[0]),
+                                "o": float(c[1]),
+                                "h": float(c[2]),
+                                "l": float(c[3]),
+                                "c": float(c[4]),
+                                "v": float(c[5]),
+                            }
+                            for c in rows
+                        ]
+        except Exception:
+            pass
+
+        # 3. Hyperliquid Fallback
         end_ms = int(time.time() * 1000)
         start_ms = end_ms - (limit * INTERVAL_MS[interval])
         raw = await self._post_info(
@@ -111,11 +234,8 @@ class MarketDataFeed:
             for c in raw
         ]
 
-    async def refresh_top_whales(self, session: aiohttp.ClientSession, top_n: int = 12):
-        """
-        24 ghante mein sirf ek baar leaderboard se top profitable wallets nikalta hai,
-        phir gc.collect() karke Render RAM turant free kar deta hai.
-        """
+    async def refresh_top_whales(self, session: aiohttp.ClientSession, top_n: int = 6):
+        """24 ghante mein sirf 1 baar top profitable wallets nikalta hai."""
         now = time.time()
         if self.top_whales and (now - self.last_whale_refresh) < 86400:
             return
@@ -130,35 +250,38 @@ class MarketDataFeed:
             scored = []
             for r in rows:
                 acct_val = float(r.get("accountValue", 0) or 0)
-                if acct_val < 500_000:  # Sirf $500k+ whales
+                if acct_val < 500_000:
                     continue
                 month_pnl = 0.0
                 for window_name, stats in r.get("windowPerformances", []):
                     if window_name == "month":
                         month_pnl = float(stats.get("pnl", 0) or 0)
                         break
-                if month_pnl > 100_000:  # Last 30 days mein $100k+ profit
+                if month_pnl > 100_000:
                     scored.append((month_pnl, r["ethAddress"]))
 
             scored.sort(reverse=True, key=lambda x: x[0])
             self.top_whales = [addr for _, addr in scored[:top_n]]
             self.last_whale_refresh = now
 
-            # Free 40MB leaderboard JSON from RAM immediately
             del data, rows, scored
             gc.collect()
         except Exception as e:
             print(f"[Whale Refresh Warning] {e}")
 
     async def fetch_whale_bias(self, session: aiohttp.ClientSession) -> dict:
-        """Top profitable wallets ki live open positions aggregate karta hai."""
-        await self.refresh_top_whales(session)
+        """Top 6 whales ki live positions — har 30 minute mein cached update (zero 429 spam)."""
+        now = time.time()
+        if self.whale_bias_cache and (now - self.last_whale_bias_fetch) < 1800:
+            return self.whale_bias_cache
+
+        await self.refresh_top_whales(session, top_n=6)
         bias = {c: {"long_usd": 0.0, "short_usd": 0.0, "whale_count": 0} for c in WATCHLIST}
 
         for addr in self.top_whales:
             try:
                 state = await self._post_info(
-                    session, {"type": "clearinghouseState", "user": addr}
+                    session, {"type": "clearinghouseState", "user": addr}, retries=2
                 )
                 for ap in state.get("assetPositions", []):
                     pos = ap.get("position", {})
@@ -189,4 +312,7 @@ class MarketDataFeed:
                 )
             else:
                 d["net_bias"] = "NEUTRAL"
+
+        self.whale_bias_cache = bias
+        self.last_whale_bias_fetch = now
         return bias

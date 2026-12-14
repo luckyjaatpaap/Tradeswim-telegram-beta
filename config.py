@@ -3,6 +3,11 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+
+def _parse_ids(raw: str) -> list:
+    return [x.strip() for x in (raw or "").split(",") if x.strip()]
+
+
 # --- 5-COIN SNIPER ROSTER ---
 WATCHLIST = ["BTC", "ETH", "SOL", "BNB", "XRP"]
 PRIMARY_TF = "15m"
@@ -26,7 +31,7 @@ SLIPPAGE_RATE = 0.0004          # 0.04% simulated slippage
 
 # --- HIGH-IMPACT SESSION SHIELD (UTC Hours) ---
 DANGER_UTC_WINDOWS = [
-    (12, 25, 13, 45),           # US CPI/FOMC & NY Open spike window
+    (12, 25, 13, 45),
 ]
 
 # --- API ENDPOINTS ---
@@ -34,21 +39,24 @@ HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 HL_LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
 TV_SCAN_URL = "https://scanner.tradingview.com/crypto/scan"
 
-# --- ENV KEYS ---
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+# --- MULTI-USER TELEGRAM CHAT IDS (Comma se separate karo: "id1,id2") ---
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+ALLOWED_CHAT_IDS = _parse_ids(os.getenv("TELEGRAM_CHAT_ID", ""))
+PRIMARY_CHAT_ID = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else ""
 
-# Optional: Alag-alag phone ringtone ke liye 3 separate private channels
-PROFIT_CHAT_ID = os.getenv("PROFIT_CHAT_ID", "") or TELEGRAM_CHAT_ID
-LOSS_CHAT_ID = os.getenv("LOSS_CHAT_ID", "") or TELEGRAM_CHAT_ID
-ERROR_CHAT_ID = os.getenv("ERROR_CHAT_ID", "") or TELEGRAM_CHAT_ID
+# Profit/Loss alerts sabhi allowed users ko jayenge; Error alerts sirf owner (1st ID) ko
+PROFIT_CHAT_IDS = _parse_ids(os.getenv("PROFIT_CHAT_ID", "")) or ALLOWED_CHAT_IDS
+LOSS_CHAT_IDS = _parse_ids(os.getenv("LOSS_CHAT_ID", "")) or ALLOWED_CHAT_IDS
+ERROR_CHAT_IDS = _parse_ids(os.getenv("ERROR_CHAT_ID", "")) or (
+    [PRIMARY_CHAT_ID] if PRIMARY_CHAT_ID else []
+)
 
-# Free AI Keys (Gemini Primary + Groq Optional Fallback)
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+# Free AI Keys
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
 
-# Free Cloud Memory (Supabase Optional - bina iske local file fallback chalega)
-SUPABASE_URL = os.getenv("SUPABASE_URL", "")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
+# Free Cloud Memory (Supabase)
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
 
 PORT = int(os.getenv("PORT", "10000"))

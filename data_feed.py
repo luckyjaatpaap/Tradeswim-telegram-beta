@@ -1,13 +1,13 @@
 import asyncio
-import gc
 import json
 import time
 import aiohttp
 from datetime import datetime, timezone
-from config import WATCHLIST, HL_INFO_URL, HL_LEADERBOARD_URL, DANGER_UTC_WINDOWS
+from config import WATCHLIST, HL_INFO_URL, DANGER_UTC_WINDOWS
 
 BINANCE_DATA_URL = "https://data-api.binance.vision/api/v3"
-OKX_CANDLE_URL = "https://www.okx.com/api/v5/market/candles"
+BINANCE_FAPI_URL = "https://fapi.binance.com/futures/data"
+OKX_API_URL = "https://www.okx.com/api/v5"
 
 INTERVAL_MS = {
     "5m": 5 * 60 * 1000,
@@ -23,18 +23,24 @@ OKX_BAR_MAP = {
     "4h": "4H",
 }
 
+WHALE_ORDER_MIN_USD = {
+    "BTC": 10000.0,
+    "ETH": 8000.0,
+    "SOL": 3000.0,
+    "BNB": 2500.0,
+    "XRP": 2500.0,
+}
+
 
 class MarketDataFeed:
     def __init__(self):
-        self.top_whales = []
-        self.last_whale_refresh = 0
         self.whale_bias_cache = None
         self.last_whale_bias_fetch = 0
         self.funding_cache = {}
         self.last_funding_fetch = 0
         self.prev_oi = {}
 
-        # Hyperliquid rate-limit shield (calls ko smooth space karta hai)
+        # Hyperliquid rate-limit shield
         self._hl_lock = asyncio.Lock()
         self._last_hl_call = 0.0
         self._min_hl_gap = 0.85
@@ -97,7 +103,6 @@ class MarketDataFeed:
         try:
             meta_ctx = await self._post_info(session, {"type": "metaAndAssetCtxs"})
 
-            # Cross-exchange funding har 10 min mein sirf 1 baar refresh karo
             now = time.time()
             if not self.funding_cache or (now - self.last_funding_fetch) > 600:
                 try:
@@ -154,11 +159,7 @@ class MarketDataFeed:
     async def fetch_candles(
         self, session: aiohttp.ClientSession, coin: str, interval: str = "15m", limit: int = 120
     ) -> list:
-        """
-        Primary: Binance Data Vision (zero geo-block, high limit, TradingView exact match).
-        Fallback 1: OKX Public API | Fallback 2: Hyperliquid.
-        """
-        # 1. Binance Data Vision
+        """Primary: Binance Data Vision | Fallback 1: OKX | Fallback 2: Hyperliquid."""
         try:
             url = f"{BINANCE_DATA_URL}/klines"
             params = {"symbol": f"{coin}USDT", "interval": interval, "limit": limit}
@@ -180,14 +181,13 @@ class MarketDataFeed:
         except Exception:
             pass
 
-        # 2. OKX Fallback
         try:
             params = {
                 "instId": f"{coin}-USDT",
                 "bar": OKX_BAR_MAP.get(interval, "15m"),
                 "limit": str(min(limit, 100)),
             }
-            async with session.get(OKX_CANDLE_URL, params=params, timeout=12) as resp:
+            async with session.get(f"{OKX_API_URL}/market/candles", params=params, timeout=12) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     rows = data.get("data", [])
@@ -207,7 +207,6 @@ class MarketDataFeed:
         except Exception:
             pass
 
-        # 3. Hyperliquid Fallback
         end_ms = int(time.time() * 1000)
         start_ms = end_ms - (limit * INTERVAL_MS[interval])
         raw = await self._post_info(
@@ -234,85 +233,111 @@ class MarketDataFeed:
             for c in raw
         ]
 
-    async def refresh_top_whales(self, session: aiohttp.ClientSession, top_n: int = 6):
-        """24 ghante mein sirf 1 baar top profitable wallets nikalta hai."""
-        now = time.time()
-        if self.top_whales and (now - self.last_whale_refresh) < 86400:
-            return
+    async def _fetch_top_trader_long_pct(self, session: aiohttp.ClientSession, coin: str):
+        """Binance Top 20% Pro Traders Long % (with OKX global fallback)."""
+        try:
+            url = f"{BINANCE_FAPI_URL}/topLongShortPositionRatio"
+            params = {"symbol": f"{coin}USDT", "period": "15m", "limit": 1}
+            async with session.get(url, params=params, timeout=8) as resp:
+                if resp.status == 200:
+                    rows = await resp.json()
+                    if rows:
+                        return round(float(rows[0]["longAccount"]) * 100.0, 1)
+        except Exception:
+            pass
 
         try:
-            async with session.get(HL_LEADERBOARD_URL, timeout=30) as resp:
-                if resp.status != 200:
-                    return
-                data = await resp.json()
+            url = f"{OKX_API_URL}/rubik/stat/contracts/long-short-account-ratio"
+            params = {"ccy": coin, "period": "5m"}
+            async with session.get(url, params=params, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    rows = data.get("data", [])
+                    if rows:
+                        ratio = float(rows[0][1])
+                        return round((ratio / (1.0 + ratio)) * 100.0, 1)
+        except Exception:
+            pass
 
-            rows = data.get("leaderboardRows", [])
-            scored = []
-            for r in rows:
-                acct_val = float(r.get("accountValue", 0) or 0)
-                if acct_val < 500_000:
-                    continue
-                month_pnl = 0.0
-                for window_name, stats in r.get("windowPerformances", []):
-                    if window_name == "month":
-                        month_pnl = float(stats.get("pnl", 0) or 0)
-                        break
-                if month_pnl > 100_000:
-                    scored.append((month_pnl, r["ethAddress"]))
+        return None
 
-            scored.sort(reverse=True, key=lambda x: x[0])
-            self.top_whales = [addr for _, addr in scored[:top_n]]
-            self.last_whale_refresh = now
+    async def _fetch_coin_whale_flow(self, session: aiohttp.ClientSession, coin: str) -> dict:
+        """Live large whale orders (Binance aggTrades) + Top Pro Trader Long/Short ratio."""
+        min_usd = WHALE_ORDER_MIN_USD.get(coin, 3000.0)
+        big_buy, big_sell, big_count = 0.0, 0.0, 0
+        tot_buy, tot_sell, tot_large = 0.0, 0.0, 0
 
-            del data, rows, scored
-            gc.collect()
+        try:
+            url = f"{BINANCE_DATA_URL}/aggTrades"
+            params = {"symbol": f"{coin}USDT", "limit": 1000}
+            async with session.get(url, params=params, timeout=10) as resp:
+                if resp.status == 200:
+                    trades = await resp.json()
+                    for t in trades:
+                        usd = float(t["p"]) * float(t["q"])
+                        is_sell = bool(t["m"])  # m=False -> aggressive buyer, m=True -> aggressive seller
+                        if is_sell:
+                            tot_sell += usd
+                        else:
+                            tot_buy += usd
+
+                        if usd >= min_usd:
+                            big_count += 1
+                            if is_sell:
+                                big_sell += usd
+                            else:
+                                big_buy += usd
+                        elif usd >= 1000.0:
+                            tot_large += 1
         except Exception as e:
-            print(f"[Whale Refresh Warning] {e}")
+            print(f"[Whale Flow Warning {coin}] {e}")
+
+        # Agar abhi market shaant hai aur kam whale prints hain, toh total aggressive flow dikhao
+        if big_count >= 3:
+            long_usd, short_usd, count = big_buy, big_sell, big_count
+        else:
+            long_usd, short_usd, count = tot_buy, tot_sell, max(big_count, tot_large)
+
+        top_long_pct = await self._fetch_top_trader_long_pct(session, coin)
+
+        total = long_usd + short_usd
+        flow_ratio = (long_usd / total) if total > 0 else 0.5
+        if top_long_pct is not None:
+            combined = 0.55 * flow_ratio + 0.45 * (top_long_pct / 100.0)
+        else:
+            combined = flow_ratio
+
+        if total == 0 and top_long_pct is None:
+            net_bias = "NEUTRAL"
+        elif combined >= 0.55:
+            net_bias = "BULLISH"
+        elif combined <= 0.45:
+            net_bias = "BEARISH"
+        else:
+            net_bias = "NEUTRAL"
+
+        return {
+            "long_usd": round(long_usd, 0),
+            "short_usd": round(short_usd, 0),
+            "whale_count": count,
+            "top_trader_long_pct": top_long_pct,
+            "net_bias": net_bias,
+        }
 
     async def fetch_whale_bias(self, session: aiohttp.ClientSession) -> dict:
-        """Top 6 whales ki live positions — har 30 minute mein cached update (zero 429 spam)."""
+        """Fast concurrent Smart Money + Whale Orderflow fetch (45s cache, never caches $0)."""
         now = time.time()
-        if self.whale_bias_cache and (now - self.last_whale_bias_fetch) < 1800:
+        if self.whale_bias_cache and (now - self.last_whale_bias_fetch) < 45:
             return self.whale_bias_cache
 
-        await self.refresh_top_whales(session, top_n=6)
-        bias = {c: {"long_usd": 0.0, "short_usd": 0.0, "whale_count": 0} for c in WATCHLIST}
+        results = await asyncio.gather(
+            *(self._fetch_coin_whale_flow(session, c) for c in WATCHLIST)
+        )
+        bias = {coin: res for coin, res in zip(WATCHLIST, results)}
 
-        for addr in self.top_whales:
-            try:
-                state = await self._post_info(
-                    session, {"type": "clearinghouseState", "user": addr}, retries=2
-                )
-                for ap in state.get("assetPositions", []):
-                    pos = ap.get("position", {})
-                    coin = pos.get("coin")
-                    if coin not in bias:
-                        continue
-                    szi = float(pos.get("szi", 0) or 0)
-                    pos_val = abs(float(pos.get("positionValue", 0) or 0))
-                    if pos_val < 50_000:
-                        continue
-                    bias[coin]["whale_count"] += 1
-                    if szi > 0:
-                        bias[coin]["long_usd"] += pos_val
-                    elif szi < 0:
-                        bias[coin]["short_usd"] += pos_val
-            except Exception:
-                continue
+        # Sirf tab cache karo jab asli non-zero data mila ho
+        if any((d["long_usd"] + d["short_usd"]) > 0 for d in bias.values()):
+            self.whale_bias_cache = bias
+            self.last_whale_bias_fetch = now
 
-        for coin, d in bias.items():
-            total = d["long_usd"] + d["short_usd"]
-            d["long_usd"] = round(d["long_usd"], 0)
-            d["short_usd"] = round(d["short_usd"], 0)
-            if total > 0:
-                d["net_bias"] = (
-                    "BULLISH" if d["long_usd"] > d["short_usd"] * 1.3
-                    else "BEARISH" if d["short_usd"] > d["long_usd"] * 1.3
-                    else "NEUTRAL"
-                )
-            else:
-                d["net_bias"] = "NEUTRAL"
-
-        self.whale_bias_cache = bias
-        self.last_whale_bias_fetch = now
         return bias

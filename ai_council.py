@@ -3,6 +3,16 @@ import re
 import aiohttp
 from config import GEMINI_API_KEY, GROQ_API_KEY
 
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.5-flash-lite",
+]
+
+
+def _mask_secret(text: str) -> str:
+    return re.sub(r"key=[^&'\"\s]+", "key=***HIDDEN***", str(text))
+
 
 def _extract_json(text: str) -> dict:
     cleaned = re.sub(r"```(?:json)?|```", "", text).strip()
@@ -14,18 +24,48 @@ def _extract_json(text: str) -> dict:
 
 
 async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-    )
+    """
+    AI Studio keys (AIza...) aur Vertex AI Express keys (AQ....) dono ko
+    auto-detect karke sahi endpoint aur working model par call karta hai.
+    """
     payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0.2, "responseMimeType": "application/json"},
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+        },
     }
-    async with session.post(url, json=payload, timeout=25) as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+
+    is_vertex_key = GEMINI_API_KEY.startswith("AQ.")
+    endpoints = (
+        [
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent",
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        ]
+        if is_vertex_key
+        else [
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+            "https://aiplatform.googleapis.com/v1/publishers/google/models/{model}:generateContent",
+        ]
+    )
+
+    last_err = "No Gemini model responded"
+    for base in endpoints:
+        for model in GEMINI_MODELS:
+            url = f"{base.format(model=model)}?key={GEMINI_API_KEY}"
+            try:
+                async with session.post(url, json=payload, timeout=25) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        return data["candidates"][0]["content"]["parts"][0]["text"]
+                    body = await resp.text()
+                    last_err = f"{model} HTTP {resp.status}: {body[:140]}"
+                    if resp.status in (401, 403):
+                        break  # Is endpoint par auth fail, agla endpoint try karo
+            except Exception as e:
+                last_err = _mask_secret(e)
+
+    raise RuntimeError(f"Gemini failed -> {_mask_secret(last_err)}")
 
 
 async def _call_groq(session: aiohttp.ClientSession, prompt: str) -> str:
@@ -49,15 +89,15 @@ async def ask_ai_json(session: aiohttp.ClientSession, prompt: str) -> dict:
         try:
             return _extract_json(await _call_gemini(session, prompt))
         except Exception as e:
-            errors.append(f"Gemini failed: {e}")
+            errors.append(_mask_secret(e))
 
     if GROQ_API_KEY:
         try:
             return _extract_json(await _call_groq(session, prompt))
         except Exception as e:
-            errors.append(f"Groq failed: {e}")
+            errors.append(_mask_secret(e))
 
-    raise RuntimeError(" | ".join(errors) or "GEMINI_API_KEY ya GROQ_API_KEY set nahi hai")
+    raise RuntimeError(" | ".join(errors) or "GEMINI_API_KEY set nahi hai")
 
 
 async def run_ai_council(
@@ -67,10 +107,6 @@ async def run_ai_council(
     past_lessons: list,
     balance: float,
 ) -> dict:
-    """
-    4-Agent AI Council: Technical + Liquidity/Funding + Whales + Risk Manager.
-    Output 100% simple Hinglish mein aata hai taaki beginner bhi easily samajh jaye.
-    """
     lessons_text = "\n".join(past_lessons[-5:]) if past_lessons else "Abhi koi purani galti nahi hai."
 
     prompt = f"""
@@ -115,7 +151,6 @@ Return ONLY valid JSON:
 
 
 async def generate_postmortem_lesson(session: aiohttp.ClientSession, trade: dict, reason: str) -> str:
-    """Feature #9: Har closed trade ke baad AI 1 crisp lesson yaad rakhta hai."""
     prompt = f"""
 Yeh crypto paper trade close ho gaya:
 Coin: {trade['coin']} | Side: {trade['side']} | Score: {trade['score']}

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import time
 import traceback
 from datetime import datetime, timezone
@@ -11,10 +12,10 @@ from config import (
     TREND_TF,
     STARTING_CAPITAL,
     TELEGRAM_BOT_TOKEN,
-    TELEGRAM_CHAT_ID,
-    PROFIT_CHAT_ID,
-    LOSS_CHAT_ID,
-    ERROR_CHAT_ID,
+    ALLOWED_CHAT_IDS,
+    PROFIT_CHAT_IDS,
+    LOSS_CHAT_IDS,
+    ERROR_CHAT_IDS,
     PORT,
 )
 from data_feed import MarketDataFeed
@@ -36,7 +37,15 @@ last_update_id = 0
 auto_scan_enabled = True
 
 
-# ================= TELEGRAM API HELPERS =================
+# ================= TELEGRAM MULTI-USER HELPERS =================
+
+def _to_id_list(target) -> list:
+    if target is None:
+        return ALLOWED_CHAT_IDS
+    if isinstance(target, (list, tuple, set)):
+        return [str(x) for x in target if x]
+    return [str(target)]
+
 
 async def tg_api(session: aiohttp.ClientSession, method: str, payload: dict):
     if not TELEGRAM_BOT_TOKEN:
@@ -49,17 +58,18 @@ async def tg_api(session: aiohttp.ClientSession, method: str, payload: dict):
 async def tg_send_text(
     session: aiohttp.ClientSession,
     text: str,
-    chat_id: str = None,
+    chat_id=None,
     reply_markup: dict = None,
 ):
-    payload = {
-        "chat_id": str(chat_id or TELEGRAM_CHAT_ID),
-        "text": text,
-        "parse_mode": "HTML",
-    }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    return await tg_api(session, "sendMessage", payload)
+    first_res = {}
+    for cid in _to_id_list(chat_id):
+        payload = {"chat_id": cid, "text": text, "parse_mode": "HTML"}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        res = await tg_api(session, "sendMessage", payload)
+        if not first_res:
+            first_res = res
+    return first_res
 
 
 async def tg_edit_text(
@@ -100,33 +110,35 @@ async def tg_send_photo(
     session: aiohttp.ClientSession,
     img_bytes: bytes,
     caption: str,
-    chat_id: str = None,
+    chat_id=None,
     reply_markup: dict = None,
 ):
     if not TELEGRAM_BOT_TOKEN:
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
-    form = aiohttp.FormData()
-    form.add_field("chat_id", str(chat_id or TELEGRAM_CHAT_ID))
-    form.add_field("caption", caption)
-    form.add_field("parse_mode", "HTML")
-    if reply_markup:
-        form.add_field("reply_markup", json.dumps(reply_markup))
-    form.add_field("photo", img_bytes, filename="chart.png", content_type="image/png")
-    await session.post(url, data=form, timeout=25)
+    for cid in _to_id_list(chat_id):
+        form = aiohttp.FormData()
+        form.add_field("chat_id", cid)
+        form.add_field("caption", caption)
+        form.add_field("parse_mode", "HTML")
+        if reply_markup:
+            form.add_field("reply_markup", json.dumps(reply_markup))
+        form.add_field("photo", img_bytes, filename="chart.png", content_type="image/png")
+        await session.post(url, data=form, timeout=25)
 
 
-async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, chat_id: str):
+async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, chat_id=None):
     if not TELEGRAM_BOT_TOKEN:
         return
     wav_bytes = generate_tone_wav(kind)
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendAudio"
-    form = aiohttp.FormData()
-    form.add_field("chat_id", str(chat_id))
-    form.add_field("title", title)
-    form.add_field("performer", "AI Sniper Bot")
-    form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
-    await session.post(url, data=form, timeout=20)
+    for cid in _to_id_list(chat_id):
+        form = aiohttp.FormData()
+        form.add_field("chat_id", cid)
+        form.add_field("title", title)
+        form.add_field("performer", "AI Sniper Bot")
+        form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
+        await session.post(url, data=form, timeout=20)
 
 
 async def register_bot_commands(session: aiohttp.ClientSession):
@@ -141,12 +153,15 @@ async def register_bot_commands(session: aiohttp.ClientSession):
 
 async def notify_error(session: aiohttp.ClientSession, where: str, err: Exception):
     err_type = type(err).__name__
-    reason = str(err) or "Unknown error"
+    raw_reason = str(err) or "Unknown error"
+    # API keys ko hamesha mask rakho taaki leak na ho
+    reason = re.sub(r"key=[^&'\"\s]+", "key=***HIDDEN***", raw_reason)
+
     hint = "API key / internet / rate limit check karo."
     if "429" in reason:
         hint = "Free API limit temporarily full hui hai, bot khud retry karega."
-    elif "401" in reason or "403" in reason:
-        hint = "Render Environment Variables mein API Key galat ya missing hai."
+    elif "401" in reason or "403" in reason or "404" in reason:
+        hint = "Render Environment Variables mein GEMINI_API_KEY check karo (AI Studio key AIza... best rehti hai)."
     elif "Timeout" in err_type:
         hint = "Server slow respond kar raha tha, agle cycle mein theek ho jayega."
 
@@ -159,8 +174,8 @@ async def notify_error(session: aiohttp.ClientSession, where: str, err: Exceptio
     )
     print(f"[ERROR in {where}] {traceback.format_exc()}")
     try:
-        await tg_send_tune(session, "error", "Error Alert Tune", ERROR_CHAT_ID)
-        await tg_send_text(session, msg, ERROR_CHAT_ID)
+        await tg_send_tune(session, "error", "Error Alert Tune", ERROR_CHAT_IDS)
+        await tg_send_text(session, msg, ERROR_CHAT_IDS)
     except Exception:
         pass
 
@@ -298,8 +313,9 @@ def wallet_menu_view() -> tuple:
 def controls_menu_view() -> tuple:
     toggle_lbl = "⏸ Pause Auto-Scanner" if auto_scan_enabled else "▶️ Resume Auto-Scanner"
     text = (
-        "⚙️ <b>BOT CONTROLS & ALERT TUNES</b>\n\n"
-        "Yahan se tum alag-alag tunes test kar sakte ho, auto-scanner pause kar sakte ho, ya $1,000 test wallet reset kar sakte ho:"
+        f"⚙️ <b>BOT CONTROLS & ALERT TUNES</b>\n\n"
+        f"👥 <b>Authorized Users:</b> {len(ALLOWED_CHAT_IDS)}\n"
+        f"Yahan se tunes test karo, auto-scanner pause karo, ya $1,000 test wallet reset karo:"
     )
     kb = {
         "inline_keyboard": [
@@ -343,11 +359,11 @@ async def monitor_open_trades(session: aiohttp.ClientSession):
         reason = ev["reason"]
         is_profit = pnl >= 0
 
-        target_chat = PROFIT_CHAT_ID if is_profit else LOSS_CHAT_ID
+        target_chats = PROFIT_CHAT_IDS if is_profit else LOSS_CHAT_IDS
         tune_kind = "profit" if is_profit else "loss"
         tune_title = "Profit Booked Chime" if is_profit else "Stop-Loss Alert Tone"
 
-        await tg_send_tune(session, tune_kind, tune_title, target_chat)
+        await tg_send_tune(session, tune_kind, tune_title, target_chats)
 
         card_png = render_pnl_card(t, paper.state["balance"], reason, pnl)
         sign = "+" if pnl >= 0 else ""
@@ -366,7 +382,7 @@ async def monitor_open_trades(session: aiohttp.ClientSession):
             caption += f"\n\n🧠 <b>Bot ne kya seekha:</b>\n{lesson}"
 
         kb = {"inline_keyboard": [[{"text": "💼 Open Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
-        await tg_send_photo(session, card_png, caption, target_chat, reply_markup=kb)
+        await tg_send_photo(session, card_png, caption, target_chats, reply_markup=kb)
 
     await paper.save(session)
 
@@ -423,7 +439,7 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                     f"🧠 <b>Simple Reason:</b>\n{ai_plan['simple_summary']}"
                 )
                 kb = {"inline_keyboard": [[{"text": "💼 View Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
-                await tg_send_photo(session, chart_png, caption, TELEGRAM_CHAT_ID, reply_markup=kb)
+                await tg_send_photo(session, chart_png, caption, ALLOWED_CHAT_IDS, reply_markup=kb)
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"🕒 Updated: {datetime.now(timezone.utc).strftime('%H:%M UTC')}")
@@ -432,6 +448,10 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
 
 # ================= CALLBACK & COMMAND ROUTER =================
 
+def _is_authorized(chat_id: str) -> bool:
+    return (not ALLOWED_CHAT_IDS) or (str(chat_id) in ALLOWED_CHAT_IDS)
+
+
 async def handle_callback(session: aiohttp.ClientSession, cb: dict):
     global auto_scan_enabled
     cb_id = cb["id"]
@@ -439,6 +459,10 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
     msg = cb.get("message", {})
     chat_id = str(msg.get("chat", {}).get("id", ""))
     msg_id = msg.get("message_id")
+
+    if not _is_authorized(chat_id):
+        await tg_answer_cb(session, cb_id, "🔒 Private bot hai — owner se apni Chat ID add karwao.")
+        return
 
     await tg_answer_cb(session, cb_id)
 
@@ -534,7 +558,6 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
 
     elif data.startswith("askai:"):
         coin = data.split(":")[1]
-        # Agar button photo message se aaya hai toh naya message bhejo, warna edit karo
         is_photo_msg = bool(msg.get("photo"))
         if is_photo_msg:
             sent = await tg_send_text(session, f"🧠 <b>AI Council {coin}/USDT analyse kar raha hai...</b> (5 sec)", chat_id)
@@ -543,31 +566,35 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
             await tg_edit_text(session, chat_id, msg_id, f"🧠 <b>AI Council {coin}/USDT analyse kar raha hai...</b> (5 sec)")
             target_msg_id = msg_id
 
-        snapshot = await feed.fetch_market_snapshot(session)
-        whales = await feed.fetch_whale_bias(session)
-        c15 = await feed.fetch_candles(session, coin, PRIMARY_TF, 120)
-        c1h = await feed.fetch_candles(session, coin, TREND_TF, 80)
-        tv = await fetch_tv_consensus(session, coin, PRIMARY_TF)
-        btc_trend = last_scan_cache.get("BTC", {}).get("quant", {}).get("regime", "NEUTRAL")
-        q = analyze_coin(coin, c15, c1h, snapshot[coin], whales[coin], btc_trend)
-        last_scan_cache[coin] = {"quant": q, "tv": tv, "candles_15m": c15, "atr_15m": q["atr_15m"]}
+        try:
+            snapshot = await feed.fetch_market_snapshot(session)
+            whales = await feed.fetch_whale_bias(session)
+            c15 = await feed.fetch_candles(session, coin, PRIMARY_TF, 120)
+            c1h = await feed.fetch_candles(session, coin, TREND_TF, 80)
+            tv = await fetch_tv_consensus(session, coin, PRIMARY_TF)
+            btc_trend = last_scan_cache.get("BTC", {}).get("quant", {}).get("regime", "NEUTRAL")
+            q = analyze_coin(coin, c15, c1h, snapshot[coin], whales[coin], btc_trend)
+            last_scan_cache[coin] = {"quant": q, "tv": tv, "candles_15m": c15, "atr_15m": q["atr_15m"]}
 
-        plan = await run_ai_council(session, q, tv, paper.state["lessons"], paper.state["balance"])
-        dec = plan.get("decision", "SKIP")
-        badge = "🚀 LONG" if dec == "LONG" else "📉 SHORT" if dec == "SHORT" else "⏳ WAIT / SKIP"
-        txt = (
-            f"🧠 <b>AI COUNCIL LIVE VERDICT — {coin}/USDT</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"📌 <b>Advice:</b> {badge}  (Score: {plan.get('score', 0)}/100)\n"
-            f"💵 <b>Live Price:</b> {fmt_price(q['price'])}  |  📺 <b>TV:</b> {tv['rating']}\n"
-        )
-        if dec in ("LONG", "SHORT"):
-            txt += (
-                f"📍 <b>Entry:</b> {fmt_price(plan.get('entry', q['price']))}\n"
-                f"🛡 <b>SL:</b> {fmt_price(plan.get('stop_loss', 0))}\n"
-                f"🎯 <b>TP1 / TP2 / TP3:</b> {fmt_price(plan.get('tp1', 0))} / {fmt_price(plan.get('tp2', 0))} / {fmt_price(plan.get('tp3', 0))}\n"
+            plan = await run_ai_council(session, q, tv, paper.state["lessons"], paper.state["balance"])
+            dec = plan.get("decision", "SKIP")
+            badge = "🚀 LONG" if dec == "LONG" else "📉 SHORT" if dec == "SHORT" else "⏳ WAIT / SKIP"
+            txt = (
+                f"🧠 <b>AI COUNCIL LIVE VERDICT — {coin}/USDT</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📌 <b>Advice:</b> {badge}  (Score: {plan.get('score', 0)}/100)\n"
+                f"💵 <b>Live Price:</b> {fmt_price(q['price'])}  |  📺 <b>TV:</b> {tv['rating']}\n"
             )
-        txt += f"\n💬 <b>Simple Reason:</b>\n{plan.get('simple_summary', 'Market clear nahi hai.')}"
+            if dec in ("LONG", "SHORT"):
+                txt += (
+                    f"📍 <b>Entry:</b> {fmt_price(plan.get('entry', q['price']))}\n"
+                    f"🛡 <b>SL:</b> {fmt_price(plan.get('stop_loss', 0))}\n"
+                    f"🎯 <b>TP1 / TP2 / TP3:</b> {fmt_price(plan.get('tp1', 0))} / {fmt_price(plan.get('tp2', 0))} / {fmt_price(plan.get('tp3', 0))}\n"
+                )
+            txt += f"\n💬 <b>Simple Reason:</b>\n{plan.get('simple_summary', 'Market clear nahi hai.')}"
+        except Exception as e:
+            txt = f"⚠️ <b>AI Analysis Error:</b>\n{re.sub(r'key=[^&\\'\"\\s]+', 'key=***', str(e))[:220]}"
+
         kb = {
             "inline_keyboard": [
                 [
@@ -613,11 +640,11 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_edit_text(session, chat_id, msg_id, f"🧠 <b>AI SELF-LEARNING JOURNAL</b>\n\n{body}", kb)
 
     elif data == "test:profit":
-        await tg_send_tune(session, "profit", "Profit Booked Tune", PROFIT_CHAT_ID)
+        await tg_send_tune(session, "profit", "Profit Booked Tune", chat_id)
     elif data == "test:loss":
-        await tg_send_tune(session, "loss", "Stop-Loss Tune", LOSS_CHAT_ID)
+        await tg_send_tune(session, "loss", "Stop-Loss Tune", chat_id)
     elif data == "test:error":
-        await tg_send_tune(session, "error", "Error Alert Tune", ERROR_CHAT_ID)
+        await tg_send_tune(session, "error", "Error Alert Tune", chat_id)
     elif data == "test:card":
         sample = {"coin": "SOL", "side": "LONG", "leverage": 3, "entry": 142.50, "last_exit_price": 151.00, "margin": 200, "fees_paid": 0.60}
         await tg_send_photo(session, render_pnl_card(sample, 1035.20, "Sample Profit Card", 35.20), "✅ Sample Profit Screenshot", chat_id)
@@ -662,6 +689,16 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
     text = (msg.get("text") or "").strip()
     chat_id = str(msg.get("chat", {}).get("id", ""))
     if not text or not chat_id:
+        return
+
+    # Agar koi unauthorized banda /start bheje, toh usko uski Chat ID dikha do (dost ko add karna super easy)
+    if not _is_authorized(chat_id):
+        await tg_send_text(
+            session,
+            f"🔒 <b>Yeh private AI Sniper Bot hai.</b>\n\n"
+            f"Access ke liye apni yeh Chat ID bot owner ko bhejo:\n<code>{chat_id}</code>",
+            chat_id,
+        )
         return
 
     cmd = text.split()[0].lower()
@@ -754,7 +791,7 @@ async def start_server():
         await paper.load(session)
         await register_bot_commands(session)
         txt, kb = main_menu_view()
-        await tg_send_text(session, "🟢 <b>AI Hybrid Sniper Upgraded & Online!</b>\n\n" + txt, reply_markup=kb)
+        await tg_send_text(session, "🟢 <b>AI Hybrid Sniper Upgraded & Online!</b>\n\n" + txt, ALLOWED_CHAT_IDS, reply_markup=kb)
 
         await asyncio.gather(
             telegram_ui_loop(session),

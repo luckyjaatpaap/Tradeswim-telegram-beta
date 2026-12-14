@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import re
 import time
@@ -37,6 +38,13 @@ last_update_id = 0
 auto_scan_enabled = True
 
 
+def safe_err_text(err) -> str:
+    """API keys hide karta hai aur HTML tags escape karta hai (Python 3.11 safe)."""
+    raw = str(err) or type(err).__name__
+    masked = re.sub(r"key=[^&'\"\s]+", "key=***HIDDEN***", raw)
+    return html.escape(masked[:220])
+
+
 # ================= TELEGRAM MULTI-USER HELPERS =================
 
 def _to_id_list(target) -> list:
@@ -63,12 +71,15 @@ async def tg_send_text(
 ):
     first_res = {}
     for cid in _to_id_list(chat_id):
-        payload = {"chat_id": cid, "text": text, "parse_mode": "HTML"}
-        if reply_markup:
-            payload["reply_markup"] = reply_markup
-        res = await tg_api(session, "sendMessage", payload)
-        if not first_res:
-            first_res = res
+        try:
+            payload = {"chat_id": cid, "text": text, "parse_mode": "HTML"}
+            if reply_markup:
+                payload["reply_markup"] = reply_markup
+            res = await tg_api(session, "sendMessage", payload)
+            if not first_res:
+                first_res = res
+        except Exception as e:
+            print(f"[tg_send_text warning {cid}] {e}")
     return first_res
 
 
@@ -87,7 +98,23 @@ async def tg_edit_text(
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    await tg_api(session, "editMessageText", payload)
+    res = await tg_api(session, "editMessageText", payload)
+    if not res.get("ok") and "message is not modified" not in str(res.get("description", "")).lower():
+        await tg_send_text(session, text, chat_id, reply_markup)
+
+
+async def tg_show_panel(
+    session: aiohttp.ClientSession,
+    chat_id: str,
+    msg: dict,
+    text: str,
+    reply_markup: dict = None,
+):
+    """Photo message ke button par naya panel bhejta hai, text message ko in-place edit karta hai."""
+    if msg.get("photo"):
+        return await tg_send_text(session, text, chat_id, reply_markup)
+    await tg_edit_text(session, chat_id, msg.get("message_id"), text, reply_markup)
+    return {"result": {"message_id": msg.get("message_id")}}
 
 
 async def tg_delete_msg(session: aiohttp.ClientSession, chat_id: str, message_id: int):
@@ -117,14 +144,17 @@ async def tg_send_photo(
         return
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendPhoto"
     for cid in _to_id_list(chat_id):
-        form = aiohttp.FormData()
-        form.add_field("chat_id", cid)
-        form.add_field("caption", caption)
-        form.add_field("parse_mode", "HTML")
-        if reply_markup:
-            form.add_field("reply_markup", json.dumps(reply_markup))
-        form.add_field("photo", img_bytes, filename="chart.png", content_type="image/png")
-        await session.post(url, data=form, timeout=25)
+        try:
+            form = aiohttp.FormData()
+            form.add_field("chat_id", cid)
+            form.add_field("caption", caption)
+            form.add_field("parse_mode", "HTML")
+            if reply_markup:
+                form.add_field("reply_markup", json.dumps(reply_markup))
+            form.add_field("photo", img_bytes, filename="chart.png", content_type="image/png")
+            await session.post(url, data=form, timeout=25)
+        except Exception as e:
+            print(f"[tg_send_photo warning {cid}] {e}")
 
 
 async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, chat_id=None):
@@ -133,12 +163,15 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
     wav_bytes = generate_tone_wav(kind)
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendAudio"
     for cid in _to_id_list(chat_id):
-        form = aiohttp.FormData()
-        form.add_field("chat_id", cid)
-        form.add_field("title", title)
-        form.add_field("performer", "AI Sniper Bot")
-        form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
-        await session.post(url, data=form, timeout=20)
+        try:
+            form = aiohttp.FormData()
+            form.add_field("chat_id", cid)
+            form.add_field("title", title)
+            form.add_field("performer", "AI Sniper Bot")
+            form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
+            await session.post(url, data=form, timeout=20)
+        except Exception as e:
+            print(f"[tg_send_tune warning {cid}] {e}")
 
 
 async def register_bot_commands(session: aiohttp.ClientSession):
@@ -153,9 +186,7 @@ async def register_bot_commands(session: aiohttp.ClientSession):
 
 async def notify_error(session: aiohttp.ClientSession, where: str, err: Exception):
     err_type = type(err).__name__
-    raw_reason = str(err) or "Unknown error"
-    # API keys ko hamesha mask rakho taaki leak na ho
-    reason = re.sub(r"key=[^&'\"\s]+", "key=***HIDDEN***", raw_reason)
+    reason = safe_err_text(err)
 
     hint = "API key / internet / rate limit check karo."
     if "429" in reason:
@@ -167,9 +198,9 @@ async def notify_error(session: aiohttp.ClientSession, where: str, err: Exceptio
 
     msg = (
         f"🚨 <b>BOT ERROR ALERT</b>\n\n"
-        f"<b>Kaha hua:</b> {where}\n"
-        f"<b>Error Type:</b> {err_type}\n"
-        f"<b>Asli Reason:</b> {reason[:220]}\n\n"
+        f"<b>Kaha hua:</b> {html.escape(where)}\n"
+        f"<b>Error Type:</b> {html.escape(err_type)}\n"
+        f"<b>Asli Reason:</b> {reason}\n\n"
         f"💡 <b>Kya karna hai:</b> {hint}"
     )
     print(f"[ERROR in {where}] {traceback.format_exc()}")
@@ -468,22 +499,23 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
 
     if data == "menu:home":
         txt, kb = main_menu_view()
-        await tg_edit_text(session, chat_id, msg_id, txt, kb)
+        await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:coins":
         txt, kb = coins_menu_view()
-        await tg_edit_text(session, chat_id, msg_id, txt, kb)
+        await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:wallet":
         txt, kb = wallet_menu_view()
-        await tg_edit_text(session, chat_id, msg_id, txt, kb)
+        await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:controls":
         txt, kb = controls_menu_view()
-        await tg_edit_text(session, chat_id, msg_id, txt, kb)
+        await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:radar":
-        await tg_edit_text(session, chat_id, msg_id, "🔍 <b>5 coins live scan ho rahe hain...</b> (3-5 sec)")
+        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>5 coins live scan ho rahe hain...</b> (3-5 sec)")
+        target_id = panel.get("result", {}).get("message_id") or msg_id
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {
             "inline_keyboard": [
@@ -494,10 +526,11 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
                 [{"text": "🏠 Main Menu", "callback_data": "menu:home"}],
             ]
         }
-        await tg_edit_text(session, chat_id, msg_id, radar_txt, kb)
+        await tg_edit_text(session, chat_id, target_id, radar_txt, kb)
 
     elif data == "menu:whales":
-        await tg_edit_text(session, chat_id, msg_id, "🐋 <b>Smart Money & Whale Flow check ho raha hai...</b>")
+        panel = await tg_show_panel(session, chat_id, msg, "🐋 <b>Smart Money & Whale Flow check ho raha hai...</b>")
+        target_id = panel.get("result", {}).get("message_id") or msg_id
         whales = await feed.fetch_whale_bias(session)
         lines = ["🐋 <b>SMART MONEY — LIVE WHALE FLOW</b>", "━━━━━━━━━━━━━━━━━━━━"]
         for c in WATCHLIST:
@@ -516,12 +549,12 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
                 ]
             ]
         }
-        await tg_edit_text(session, chat_id, msg_id, "\n".join(lines), kb)
+        await tg_edit_text(session, chat_id, target_id, "\n".join(lines), kb)
 
     elif data.startswith("coin:"):
         coin = data.split(":")[1]
         txt, kb = single_coin_menu_view(coin)
-        await tg_edit_text(session, chat_id, msg_id, txt, kb)
+        await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data.startswith("chart:"):
         _, coin, tf = data.split(":")
@@ -558,13 +591,8 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
 
     elif data.startswith("askai:"):
         coin = data.split(":")[1]
-        is_photo_msg = bool(msg.get("photo"))
-        if is_photo_msg:
-            sent = await tg_send_text(session, f"🧠 <b>AI Council {coin}/USDT analyse kar raha hai...</b> (5 sec)", chat_id)
-            target_msg_id = sent.get("result", {}).get("message_id")
-        else:
-            await tg_edit_text(session, chat_id, msg_id, f"🧠 <b>AI Council {coin}/USDT analyse kar raha hai...</b> (5 sec)")
-            target_msg_id = msg_id
+        panel = await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI Council {coin}/USDT analyse kar raha hai...</b> (5 sec)")
+        target_msg_id = panel.get("result", {}).get("message_id") or msg_id
 
         try:
             snapshot = await feed.fetch_market_snapshot(session)
@@ -593,7 +621,8 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
                 )
             txt += f"\n💬 <b>Simple Reason:</b>\n{plan.get('simple_summary', 'Market clear nahi hai.')}"
         except Exception as e:
-            txt = f"⚠️ <b>AI Analysis Error:</b>\n{re.sub(r'key=[^&\\'\"\\s]+', 'key=***', str(e))[:220]}"
+            clean_err = safe_err_text(e)
+            txt = f"⚠️ <b>AI Analysis Error:</b>\n{clean_err}"
 
         kb = {
             "inline_keyboard": [
@@ -618,7 +647,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
                 for t in trades
             )
         kb = {"inline_keyboard": [[{"text": "🔙 Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
-        await tg_edit_text(session, chat_id, msg_id, f"⚡ <b>ACTIVE PAPER TRADES</b>\n\n{body}", kb)
+        await tg_show_panel(session, chat_id, msg, f"⚡ <b>ACTIVE PAPER TRADES</b>\n\n{body}", kb)
 
     elif data == "wallet:history":
         closed = paper.state["closed_trades"][-8:]
@@ -631,13 +660,13 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
                 for t in reversed(closed)
             )
         kb = {"inline_keyboard": [[{"text": "🔙 Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
-        await tg_edit_text(session, chat_id, msg_id, f"📜 <b>RECENT CLOSED TRADES</b>\n\n{body}", kb)
+        await tg_show_panel(session, chat_id, msg, f"📜 <b>RECENT CLOSED TRADES</b>\n\n{body}", kb)
 
     elif data == "wallet:journal":
         lessons = paper.state["lessons"][-6:]
         body = "\n".join(f"• {l}" for l in lessons) if lessons else "Pehla trade close hote hi bot yahan apna lesson save karega."
         kb = {"inline_keyboard": [[{"text": "🔙 Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
-        await tg_edit_text(session, chat_id, msg_id, f"🧠 <b>AI SELF-LEARNING JOURNAL</b>\n\n{body}", kb)
+        await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI SELF-LEARNING JOURNAL</b>\n\n{body}", kb)
 
     elif data == "test:profit":
         await tg_send_tune(session, "profit", "Profit Booked Tune", chat_id)
@@ -652,7 +681,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
     elif data == "ctrl:toggle_auto":
         auto_scan_enabled = not auto_scan_enabled
         txt, kb = controls_menu_view()
-        await tg_edit_text(session, chat_id, msg_id, txt, kb)
+        await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "ctrl:reset_ask":
         kb = {
@@ -663,10 +692,10 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
                 ]
             ]
         }
-        await tg_edit_text(
+        await tg_show_panel(
             session,
             chat_id,
-            msg_id,
+            msg,
             "⚠️ <b>Pakka $1,000 Paper Wallet fresh start karna hai?</b>\nSaare open trades aur purani history zero ho jayegi.",
             kb,
         )
@@ -682,7 +711,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         paper.state["closed_trades"] = []
         await paper.save(session)
         txt, kb = main_menu_view()
-        await tg_edit_text(session, chat_id, msg_id, "✅ <b>Wallet $1,000.00 par reset ho gaya!</b>\n\n" + txt, kb)
+        await tg_show_panel(session, chat_id, msg, "✅ <b>Wallet $1,000.00 par reset ho gaya!</b>\n\n" + txt, kb)
 
 
 async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
@@ -691,7 +720,6 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
     if not text or not chat_id:
         return
 
-    # Agar koi unauthorized banda /start bheje, toh usko uski Chat ID dikha do (dost ko add karna super easy)
     if not _is_authorized(chat_id):
         await tg_send_text(
             session,

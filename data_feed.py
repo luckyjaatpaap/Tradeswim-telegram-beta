@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 from config import WATCHLIST, HL_INFO_URL, DANGER_UTC_WINDOWS
 
 BINANCE_DATA_URL = "https://data-api.binance.vision/api/v3"
-BINANCE_FAPI_URL = "https://fapi.binance.com/futures/data"
 OKX_API_URL = "https://www.okx.com/api/v5"
+GATE_API_URL = "https://api.gateio.ws/api/v4"
 
 INTERVAL_MS = {
     "5m": 5 * 60 * 1000,
@@ -24,11 +24,11 @@ OKX_BAR_MAP = {
 }
 
 WHALE_ORDER_MIN_USD = {
-    "BTC": 10000.0,
-    "ETH": 8000.0,
-    "SOL": 3000.0,
-    "BNB": 2500.0,
-    "XRP": 2500.0,
+    "BTC": 5000.0,
+    "ETH": 4000.0,
+    "SOL": 2000.0,
+    "BNB": 1500.0,
+    "XRP": 1500.0,
 }
 
 
@@ -40,13 +40,11 @@ class MarketDataFeed:
         self.last_funding_fetch = 0
         self.prev_oi = {}
 
-        # Hyperliquid rate-limit shield
         self._hl_lock = asyncio.Lock()
         self._last_hl_call = 0.0
         self._min_hl_gap = 0.85
 
     def is_danger_window(self) -> bool:
-        """Feature #5: High-impact US macro/NY open window check."""
         now = datetime.now(timezone.utc)
         now_mins = now.hour * 60 + now.minute
         for sh, sm, eh, em in DANGER_UTC_WINDOWS:
@@ -55,7 +53,6 @@ class MarketDataFeed:
         return False
 
     async def _post_info(self, session: aiohttp.ClientSession, payload: dict, retries: int = 3):
-        """Rate-limit safe Hyperliquid POST call with automatic 429 retry."""
         for attempt in range(retries):
             async with self._hl_lock:
                 wait = self._min_hl_gap - (time.time() - self._last_hl_call)
@@ -72,11 +69,38 @@ class MarketDataFeed:
 
         raise RuntimeError("Hyperliquid 429 limit hit after retries")
 
+    async def _fetch_okx_snapshot_fallback(self, session: aiohttp.ClientSession) -> dict:
+        url = f"{OKX_API_URL}/market/tickers"
+        async with session.get(url, params={"instType": "SPOT"}, timeout=15) as resp:
+            resp.raise_for_status()
+            data = await resp.json()
+
+        wanted = {f"{c}-USDT": c for c in WATCHLIST}
+        snapshot = {}
+        for r in data.get("data", []):
+            coin = wanted.get(r.get("instId"))
+            if not coin:
+                continue
+            last_px = float(r["last"])
+            open_24 = float(r.get("open24h") or last_px)
+            chg = ((last_px - open_24) / open_24 * 100.0) if open_24 > 0 else 0.0
+            snapshot[coin] = {
+                "price": last_px,
+                "change_24h_pct": round(chg, 2),
+                "oi_usd": 0.0,
+                "oi_change_pct": 0.0,
+                "vol_24h_usd": round(float(r.get("volCcy24h") or 0.0), 2),
+                "funding_hourly": 0.0,
+                "funding_apr_pct": 0.0,
+                "cross_funding": {},
+                "premium_pct": 0.0,
+            }
+        return snapshot
+
     async def _fetch_binance_snapshot_fallback(self, session: aiohttp.ClientSession) -> dict:
-        """Agar Hyperliquid temporarily 429 de, toh Binance Data Vision se live prices."""
         symbols = json.dumps([f"{c}USDT" for c in WATCHLIST], separators=(",", ":"))
         url = f"{BINANCE_DATA_URL}/ticker/24hr"
-        async with session.get(url, params={"symbols": symbols}, timeout=15) as resp:
+        async with session.get(url, params={"symbols": symbols}, timeout=12) as resp:
             resp.raise_for_status()
             rows = await resp.json()
 
@@ -99,7 +123,7 @@ class MarketDataFeed:
         return snapshot
 
     async def fetch_market_snapshot(self, session: aiohttp.ClientSession) -> dict:
-        """Live price, OI, volume aur cross-exchange funding (with automatic Binance backup)."""
+        """Primary: Hyperliquid (OI + Funding) | Fallback 1: Binance | Fallback 2: OKX."""
         try:
             meta_ctx = await self._post_info(session, {"type": "metaAndAssetCtxs"})
 
@@ -153,41 +177,23 @@ class MarketDataFeed:
                 }
             return snapshot
         except Exception as e:
-            print(f"[Hyperliquid Snapshot Fallback -> Binance] {e}")
-            return await self._fetch_binance_snapshot_fallback(session)
+            print(f"[Snapshot Fallback 1 -> Binance] {e}")
+            try:
+                return await self._fetch_binance_snapshot_fallback(session)
+            except Exception:
+                return await self._fetch_okx_snapshot_fallback(session)
 
     async def fetch_candles(
         self, session: aiohttp.ClientSession, coin: str, interval: str = "15m", limit: int = 120
     ) -> list:
-        """Primary: Binance Data Vision | Fallback 1: OKX | Fallback 2: Hyperliquid."""
-        try:
-            url = f"{BINANCE_DATA_URL}/klines"
-            params = {"symbol": f"{coin}USDT", "interval": interval, "limit": limit}
-            async with session.get(url, params=params, timeout=12) as resp:
-                if resp.status == 200:
-                    raw = await resp.json()
-                    if raw:
-                        return [
-                            {
-                                "t": int(c[0]),
-                                "o": float(c[1]),
-                                "h": float(c[2]),
-                                "l": float(c[3]),
-                                "c": float(c[4]),
-                                "v": float(c[5]),
-                            }
-                            for c in raw
-                        ]
-        except Exception:
-            pass
-
+        """Primary: OKX (Fast, zero geo-block) | Fallback 1: Binance Data Vision | Fallback 2: Hyperliquid."""
         try:
             params = {
                 "instId": f"{coin}-USDT",
                 "bar": OKX_BAR_MAP.get(interval, "15m"),
                 "limit": str(min(limit, 100)),
             }
-            async with session.get(f"{OKX_API_URL}/market/candles", params=params, timeout=12) as resp:
+            async with session.get(f"{OKX_API_URL}/market/candles", params=params, timeout=10) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     rows = data.get("data", [])
@@ -203,6 +209,27 @@ class MarketDataFeed:
                                 "v": float(c[5]),
                             }
                             for c in rows
+                        ]
+        except Exception:
+            pass
+
+        try:
+            url = f"{BINANCE_DATA_URL}/klines"
+            params = {"symbol": f"{coin}USDT", "interval": interval, "limit": limit}
+            async with session.get(url, params=params, timeout=10) as resp:
+                if resp.status == 200:
+                    raw = await resp.json()
+                    if raw:
+                        return [
+                            {
+                                "t": int(c[0]),
+                                "o": float(c[1]),
+                                "h": float(c[2]),
+                                "l": float(c[3]),
+                                "c": float(c[4]),
+                                "v": float(c[5]),
+                            }
+                            for c in raw
                         ]
         except Exception:
             pass
@@ -234,18 +261,7 @@ class MarketDataFeed:
         ]
 
     async def _fetch_top_trader_long_pct(self, session: aiohttp.ClientSession, coin: str):
-        """Binance Top 20% Pro Traders Long % (with OKX global fallback)."""
-        try:
-            url = f"{BINANCE_FAPI_URL}/topLongShortPositionRatio"
-            params = {"symbol": f"{coin}USDT", "period": "15m", "limit": 1}
-            async with session.get(url, params=params, timeout=8) as resp:
-                if resp.status == 200:
-                    rows = await resp.json()
-                    if rows:
-                        return round(float(rows[0]["longAccount"]) * 100.0, 1)
-        except Exception:
-            pass
-
+        """OKX Pro Traders Long/Short Account Ratio (fast, global)."""
         try:
             url = f"{OKX_API_URL}/rubik/stat/contracts/long-short-account-ratio"
             params = {"ccy": coin, "period": "5m"}
@@ -258,47 +274,75 @@ class MarketDataFeed:
                         return round((ratio / (1.0 + ratio)) * 100.0, 1)
         except Exception:
             pass
-
         return None
 
-    async def _fetch_coin_whale_flow(self, session: aiohttp.ClientSession, coin: str) -> dict:
-        """Live large whale orders (Binance aggTrades) + Top Pro Trader Long/Short ratio."""
-        min_usd = WHALE_ORDER_MIN_USD.get(coin, 3000.0)
-        big_buy, big_sell, big_count = 0.0, 0.0, 0
-        tot_buy, tot_sell, tot_large = 0.0, 0.0, 0
-
+    async def _fetch_recent_trades_tape(self, session: aiohttp.ClientSession, coin: str) -> list:
+        """
+        Live aggressive Buy/Sell tape.
+        Primary: OKX (500 trades) | Backup: Gate.io (500 trades).
+        Returns list of (usd_value, is_sell).
+        """
+        # 1. OKX Live Trades
         try:
-            url = f"{BINANCE_DATA_URL}/aggTrades"
-            params = {"symbol": f"{coin}USDT", "limit": 1000}
+            url = f"{OKX_API_URL}/market/trades"
+            params = {"instId": f"{coin}-USDT", "limit": "500"}
             async with session.get(url, params=params, timeout=10) as resp:
                 if resp.status == 200:
-                    trades = await resp.json()
-                    for t in trades:
-                        usd = float(t["p"]) * float(t["q"])
-                        is_sell = bool(t["m"])  # m=False -> aggressive buyer, m=True -> aggressive seller
-                        if is_sell:
-                            tot_sell += usd
-                        else:
-                            tot_buy += usd
-
-                        if usd >= min_usd:
-                            big_count += 1
-                            if is_sell:
-                                big_sell += usd
-                            else:
-                                big_buy += usd
-                        elif usd >= 1000.0:
-                            tot_large += 1
+                    data = await resp.json()
+                    rows = data.get("data", [])
+                    if rows:
+                        return [
+                            (float(t["px"]) * float(t["sz"]), t.get("side") == "sell")
+                            for t in rows
+                        ]
         except Exception as e:
-            print(f"[Whale Flow Warning {coin}] {e}")
+            print(f"[OKX Trades Fallback {coin}] {e}")
 
-        # Agar abhi market shaant hai aur kam whale prints hain, toh total aggressive flow dikhao
-        if big_count >= 3:
+        # 2. Gate.io Live Trades Backup
+        try:
+            url = f"{GATE_API_URL}/spot/trades"
+            params = {"currency_pair": f"{coin}_USDT", "limit": "500"}
+            async with session.get(url, params=params, timeout=10) as resp:
+                if resp.status == 200:
+                    rows = await resp.json()
+                    if rows:
+                        return [
+                            (float(t["price"]) * float(t["amount"]), t.get("side") == "sell")
+                            for t in rows
+                        ]
+        except Exception as e:
+            print(f"[Gate Trades Fallback {coin}] {e}")
+
+        return []
+
+    async def _fetch_coin_whale_flow(self, session: aiohttp.ClientSession, coin: str) -> dict:
+        min_usd = WHALE_ORDER_MIN_USD.get(coin, 2000.0)
+        tape, top_long_pct = await asyncio.gather(
+            self._fetch_recent_trades_tape(session, coin),
+            self._fetch_top_trader_long_pct(session, coin),
+        )
+
+        big_buy, big_sell, big_count = 0.0, 0.0, 0
+        tot_buy, tot_sell = 0.0, 0.0
+
+        for usd, is_sell in tape:
+            if is_sell:
+                tot_sell += usd
+            else:
+                tot_buy += usd
+
+            if usd >= min_usd:
+                big_count += 1
+                if is_sell:
+                    big_sell += usd
+                else:
+                    big_buy += usd
+
+        # Agar bade whale prints kam hain toh total aggressive orderflow dikhao (kabhi $0 nahi)
+        if big_count >= 5:
             long_usd, short_usd, count = big_buy, big_sell, big_count
         else:
-            long_usd, short_usd, count = tot_buy, tot_sell, max(big_count, tot_large)
-
-        top_long_pct = await self._fetch_top_trader_long_pct(session, coin)
+            long_usd, short_usd, count = tot_buy, tot_sell, len(tape)
 
         total = long_usd + short_usd
         flow_ratio = (long_usd / total) if total > 0 else 0.5
@@ -309,9 +353,9 @@ class MarketDataFeed:
 
         if total == 0 and top_long_pct is None:
             net_bias = "NEUTRAL"
-        elif combined >= 0.55:
+        elif combined >= 0.54:
             net_bias = "BULLISH"
-        elif combined <= 0.45:
+        elif combined <= 0.46:
             net_bias = "BEARISH"
         else:
             net_bias = "NEUTRAL"
@@ -325,7 +369,6 @@ class MarketDataFeed:
         }
 
     async def fetch_whale_bias(self, session: aiohttp.ClientSession) -> dict:
-        """Fast concurrent Smart Money + Whale Orderflow fetch (45s cache, never caches $0)."""
         now = time.time()
         if self.whale_bias_cache and (now - self.last_whale_bias_fetch) < 45:
             return self.whale_bias_cache
@@ -335,7 +378,6 @@ class MarketDataFeed:
         )
         bias = {coin: res for coin, res in zip(WATCHLIST, results)}
 
-        # Sirf tab cache karo jab asli non-zero data mila ho
         if any((d["long_usd"] + d["short_usd"]) > 0 for d in bias.values()):
             self.whale_bias_cache = bias
             self.last_whale_bias_fetch = now

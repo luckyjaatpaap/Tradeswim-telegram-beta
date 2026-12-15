@@ -4,12 +4,12 @@ import struct
 import wave
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
-from config import TV_SCAN_URL
+from config import TV_SCAN_URL, EMA_FAST, EMA_SLOW
 from quant_engine import calc_ema, calc_rsi
 
 
 def fmt_price(price) -> str:
-    """Kabhi scientific notation (e+04) nahi aane dega — har coin ke liye exact clean price."""
+    """Har coin ke liye exact clean price (zero scientific notation)."""
     if price is None:
         return "$0.00"
     p = float(price)
@@ -20,6 +20,12 @@ def fmt_price(price) -> str:
         return f"${p:,.4f}"
     else:
         return f"${p:,.6f}"
+
+
+def fmt_pnl(val: float) -> str:
+    """Clean +$15.63 ya -$11.70 format (kabhi $-11.70 nahi aayega)."""
+    v = float(val or 0.0)
+    return f"+${v:,.2f}" if v >= 0 else f"-${abs(v):,.2f}"
 
 
 def _get_font(size: int):
@@ -39,7 +45,7 @@ def _get_font(size: int):
 async def fetch_tv_consensus(
     session: aiohttp.ClientSession, coin: str, timeframe: str = "15m"
 ) -> dict:
-    """TradingView ka exact timeframe (15m / 1h / 4h) Technical Rating laata hai."""
+    """TradingView ka exact timeframe Technical Rating laata hai."""
     tf_suffix = {
         "5m": "|5",
         "15m": "|15",
@@ -98,7 +104,7 @@ def render_trade_chart(
     quant: dict = None,
     timeframe: str = "15m",
 ) -> bytes:
-    """HD TradingView Dark Chart + Volume + EMA20 & EMA50 + Zero-Overlap Right Axis."""
+    """HD TradingView Dark Chart + Volume + Fast/Slow EMA + Zero-Overlap Right Axis."""
     W, H = 1200, 720
     img = Image.new("RGB", (W, H), "#131722")
     draw = ImageDraw.Draw(img)
@@ -111,11 +117,10 @@ def render_trade_chart(
 
     view = candles[-60:]
     closes_all = [c["c"] for c in candles]
-    ema20_all = calc_ema(closes_all, 20)
-    ema50_all = calc_ema(closes_all, 50)
+    ema_fast_all = calc_ema(closes_all, EMA_FAST)
+    ema_slow_all = calc_ema(closes_all, EMA_SLOW)
     live_rsi = quant["rsi_15m"] if quant else calc_rsi(closes_all, 14)
 
-    # Price bounds
     highs = [c["h"] for c in view]
     lows = [c["l"] for c in view]
     if signal:
@@ -141,14 +146,12 @@ def render_trade_chart(
     last_px = view[-1]["c"]
     cur_y = py(last_px)
 
-    # Active pill Y-positions collect karo taaki grey axis labels overlap na hon
     pill_ys = [cur_y]
     if signal:
         for k in ("entry", "stop_loss", "tp1", "tp2", "tp3"):
             if signal.get(k):
                 pill_ys.append(py(float(signal[k])))
 
-    # Horizontal grid + clean non-overlapping right price axis
     for i in range(6):
         y = top + int(chart_h * i / 5)
         draw.line([(left, y), (right, y)], fill="#1e222d", width=1)
@@ -159,7 +162,6 @@ def render_trade_chart(
     draw.line([(right, top), (right, vol_bottom)], fill="#2a2e39", width=2)
     draw.line([(left, vol_top - 6), (right, vol_top - 6)], fill="#1e222d", width=1)
 
-    # Top Header Bar
     draw.rectangle([(0, 0), (W, 92)], fill="#1b202e")
     side_txt = signal["decision"] if signal else "LIVE SCAN"
     badge_col = "#26a69a" if side_txt == "LONG" else "#ef5350" if side_txt == "SHORT" else "#2962ff"
@@ -179,10 +181,9 @@ def render_trade_chart(
     draw.text((208, 56), f"TradingView ({timeframe}): ", fill="#9598a1", font=f_sub)
     draw.text((420, 56), tv_rating, fill=tv_col, font=f_sub)
     draw.text((595, 56), f"|  RSI: {live_rsi}  |  ", fill="#9598a1", font=f_sub)
-    draw.text((755, 56), "EMA20", fill="#f2c94c", font=f_sub)
-    draw.text((835, 56), "EMA50", fill="#2962ff", font=f_sub)
+    draw.text((755, 56), f"EMA{EMA_FAST}", fill="#f2c94c", font=f_sub)
+    draw.text((840, 56), f"EMA{EMA_SLOW}", fill="#2962ff", font=f_sub)
 
-    # Volume Histogram & Candlesticks
     max_vol = max((c["v"] for c in view), default=1.0) or 1.0
     step_x = chart_w / len(view)
     candle_w = max(6, int(step_x * 0.64))
@@ -208,8 +209,8 @@ def render_trade_chart(
             fill=col,
         )
 
-    # EMA 20 (Yellow) & EMA 50 (Blue) — Right-aligned so 100-candle OKX feed par bhi draw ho
-    for series_all, col in ((ema20_all, "#f2c94c"), (ema50_all, "#2962ff")):
+    # Fast EMA (Yellow) & Slow EMA (Blue) right-aligned
+    for series_all, col in ((ema_fast_all, "#f2c94c"), (ema_slow_all, "#2962ff")):
         if len(series_all) >= 2:
             n = min(len(series_all), len(view))
             seg = series_all[-n:]
@@ -220,7 +221,6 @@ def render_trade_chart(
             ]
             draw.line(pts, fill=col, width=3)
 
-    # Live Current Price Dashed Line + Right Axis Pill
     cur_col = "#26a69a" if view[-1]["c"] >= view[-1]["o"] else "#ef5350"
     for x in range(left, right, 12):
         draw.line([(x, cur_y), (min(x + 6, right), cur_y)], fill=cur_col, width=1)
@@ -228,7 +228,6 @@ def render_trade_chart(
         draw.rounded_rectangle([(right + 4, cur_y - 14), (W - 8, cur_y + 14)], radius=5, fill=cur_col)
         draw.text((right + 12, cur_y - 10), fmt_price(last_px), fill="#ffffff", font=f_tag)
 
-    # Trade Entry / SL / TP Levels
     if signal:
         levels = [
             ("ENTRY", signal.get("entry"), "#2962ff"),
@@ -248,7 +247,7 @@ def render_trade_chart(
 
     draw.text(
         (28, 682),
-        "AI Hybrid Sniper  •  $1,000 Paper Engine  •  Real-Time Market Feed",
+        "Tradeswim v2 (BTC & ETH)  •  $1,000 Paper Engine  •  Real-Time Market Feed",
         fill="#6b7280",
         font=f_tag,
     )
@@ -259,7 +258,7 @@ def render_trade_chart(
 
 
 def render_pnl_card(trade: dict, new_balance: float, reason: str, pnl_usd: float) -> bytes:
-    """Crisp Binance/Bybit style Profit ya Loss Flex Card."""
+    """Crisp Profit ya Loss Flex Card (clean +$ / -$ sign)."""
     W, H = 960, 520
     is_profit = pnl_usd >= 0
     bg = "#0d1b16" if is_profit else "#1f1014"
@@ -287,7 +286,67 @@ def render_pnl_card(trade: dict, new_balance: float, reason: str, pnl_usd: float
         font=f_title,
     )
 
-    sign = "+" if pnl_usd >= 0 else ""
     margin = max(trade.get("margin", 1.0), 1.0)
     roi_pct = (pnl_usd / margin) * 100
-    draw.text((45,
+    roi_sign = "+" if roi_pct >= 0 else ""
+
+    draw.text((45, 125), fmt_pnl(pnl_usd), fill=accent, font=f_huge)
+    draw.text(
+        (45, 212),
+        f"ROI on Margin: {roi_sign}{roi_pct:.1f}%   |   {reason}",
+        fill="#cfd8dc",
+        font=f_med,
+    )
+
+    draw.rounded_rectangle([(45, 272), (915, 445)], radius=14, fill=sub_bg)
+    cols = [
+        ("Entry Price", fmt_price(trade["entry"])),
+        ("Exit Price", fmt_price(trade.get("last_exit_price", trade["entry"]))),
+        ("Fees + Slippage", f"-${trade.get('fees_paid', 0.0):.2f}"),
+        ("Updated Wallet", f"${new_balance:,.2f}"),
+    ]
+    for idx, (k, v) in enumerate(cols):
+        cx = 75 + idx * 212
+        draw.text((cx, 308), k, fill="#90a4ae", font=f_small)
+        draw.text((cx, 346), v, fill="#ffffff", font=f_med)
+
+    draw.text(
+        (45, 472),
+        "Tradeswim v2 (BTC & ETH)  •  30-Day Real-Market Paper Challenge",
+        fill="#607d8b",
+        font=f_small,
+    )
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def generate_tone_wav(kind: str) -> bytes:
+    """Profit, Loss aur Error ke liye 3 alag audio tunes."""
+    sample_rate = 16000
+    if kind == "profit":
+        notes = [(523.25, 0.14), (659.25, 0.14), (783.99, 0.14), (1046.50, 0.30)]
+    elif kind == "loss":
+        notes = [(329.63, 0.25), (0, 0.05), (261.63, 0.38)]
+    else:
+        notes = [(880.0, 0.12), (0, 0.08), (880.0, 0.12), (0, 0.08), (880.0, 0.18)]
+
+    frames = bytearray()
+    for freq, dur in notes:
+        n_samples = int(sample_rate * dur)
+        for i in range(n_samples):
+            if freq == 0:
+                val = 0
+            else:
+                env = min(1.0, (n_samples - i) / (sample_rate * 0.03))
+                val = int(16000 * env * math.sin(2 * math.pi * freq * i / sample_rate))
+            frames.extend(struct.pack("<h", val))
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(frames))
+    return buf.getvalue()

@@ -8,16 +8,20 @@ def _parse_ids(raw: str) -> list:
     return [x.strip() for x in (raw or "").split(",") if x.strip()]
 
 
-# --- 5-COIN SNIPER ROSTER ---
-WATCHLIST = ["BTC", "ETH", "SOL", "BNB", "XRP"]
+# --- TRADESWIM v2: DEDICATED BTC & ETH ROSTER ---
+WATCHLIST = ["BTC", "ETH"]
 PRIMARY_TF = "15m"
 TREND_TF = "1h"
 
+# --- RESEARCH-READY EMA PARAMETERS (10-Year Backtest se update honge) ---
+EMA_FAST = 20
+EMA_SLOW = 50
+
 # --- $1,000 PAPER TRADING ENGINE SETTINGS ---
 STARTING_CAPITAL = 1000.0
-BASE_RISK_PCT = 0.01            # 1% risk ($10) for 75-84 AI score
-HIGH_CONV_RISK_PCT = 0.02       # 2% risk ($20) for 85+ A+ AI score
-MAX_OPEN_TRADES = 2             # Max 2 active sniper trades
+BASE_RISK_PCT = 0.01            # 1% risk for 75-84 AI score
+HIGH_CONV_RISK_PCT = 0.02       # 2% risk for 85+ A+ AI score
+MAX_OPEN_TRADES = 2             # Max 2 active positions (opposite sides only via Correlation Lock)
 MAX_LEVERAGE = 5.0              # Hard leverage cap
 
 # --- PROTECTION & KILL-SWITCH ---
@@ -44,7 +48,6 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ALLOWED_CHAT_IDS = _parse_ids(os.getenv("TELEGRAM_CHAT_ID", ""))
 PRIMARY_CHAT_ID = ALLOWED_CHAT_IDS[0] if ALLOWED_CHAT_IDS else ""
 
-# Profit/Loss alerts sabhi allowed users ko jayenge; Error alerts sirf owner (1st ID) ko
 PROFIT_CHAT_IDS = _parse_ids(os.getenv("PROFIT_CHAT_ID", "")) or ALLOWED_CHAT_IDS
 LOSS_CHAT_IDS = _parse_ids(os.getenv("LOSS_CHAT_ID", "")) or ALLOWED_CHAT_IDS
 ERROR_CHAT_IDS = _parse_ids(os.getenv("ERROR_CHAT_ID", "")) or (

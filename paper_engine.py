@@ -35,6 +35,7 @@ class PaperTradingEngine:
             "closed_trades": [],
             "lessons": [],
         }
+        self.cloud_connected = False
 
     async def load(self, session: aiohttp.ClientSession):
         if SUPABASE_URL and SUPABASE_KEY:
@@ -46,10 +47,15 @@ class PaperTradingEngine:
                 }
                 async with session.get(url, headers=headers, timeout=10) as resp:
                     if resp.status == 200:
+                        self.cloud_connected = True
                         rows = await resp.json()
                         if rows and rows[0].get("payload"):
                             self.state.update(rows[0]["payload"])
+                            print("[Supabase] Wallet state loaded cleanly.")
                             return
+                    else:
+                        body = await resp.text()
+                        print(f"[Supabase Load HTTP {resp.status}] {body[:120]}")
             except Exception as e:
                 print(f"[Supabase Load Fallback] {e}")
 
@@ -76,12 +82,17 @@ class PaperTradingEngine:
                     "Content-Type": "application/json",
                     "Prefer": "resolution=merge-duplicates",
                 }
-                await session.post(
+                async with session.post(
                     url,
                     headers=headers,
                     json={"id": 1, "payload": self.state},
                     timeout=10,
-                )
+                ) as resp:
+                    if resp.status in (200, 201, 204):
+                        self.cloud_connected = True
+                    else:
+                        body = await resp.text()
+                        print(f"[Supabase Save HTTP {resp.status}] {body[:120]}")
             except Exception as e:
                 print(f"[Supabase Save Warning] {e}")
 
@@ -93,7 +104,6 @@ class PaperTradingEngine:
             self.state["consecutive_losses"] = 0
 
     def can_open_trade(self, coin: str, side: str = None) -> tuple:
-        """Kill-Switch + Max Open Trades + v2 Correlation Lock (no same-side double risk)."""
         self._roll_day_if_needed()
         now = time.time()
         if now < self.state["freeze_until"]:
@@ -127,8 +137,8 @@ class PaperTradingEngine:
         fill_price = live_price * (1 + SLIPPAGE_RATE) if side == "LONG" else live_price * (1 - SLIPPAGE_RATE)
         sl = float(signal["stop_loss"])
         sl_dist = abs(fill_price - sl) / fill_price
-        if sl_dist < 0.004:
-            sl_dist = 0.004
+        if sl_dist < 0.008:
+            sl_dist = 0.008
 
         notional = min(risk_usd / sl_dist, self.state["balance"] * MAX_LEVERAGE)
         leverage = round(max(1.0, min(MAX_LEVERAGE, notional / max(self.state["balance"] * 0.4, 1.0))), 1)
@@ -188,9 +198,17 @@ class PaperTradingEngine:
             self.state["peak_balance"] = self.state["balance"]
         return net_pnl
 
-    def update_positions(self, prices: dict, atrs: dict) -> list:
+    def update_positions(self, prices: dict, atrs: dict, ema_trends: dict = None) -> list:
+        """
+        Tradeswim v3 Trend-Following Trade Manager:
+        - TP1: 30% book + SL moves to Breakeven
+        - TP2: 35% book + 35% runner continues
+        - Wide 2.5x ATR(1h) Trailing Stop after TP1
+        - Auto-Exit if proven 1h EMA trend flips against open position
+        """
         events = []
         still_open = []
+        ema_trends = ema_trends or {}
 
         for t in self.state["open_trades"]:
             coin = t["coin"]
@@ -200,45 +218,61 @@ class PaperTradingEngine:
                 continue
 
             is_long = t["side"] == "LONG"
-            atr = atrs.get(coin, px * 0.005)
+            atr = atrs.get(coin, px * 0.01)
             closed = False
 
+            # 1. Check Stop-Loss
             sl_hit = (px <= t["stop_loss"]) if is_long else (px >= t["stop_loss"])
             if sl_hit:
                 pnl = self._book_portion(t, t["remaining_pct"], t["stop_loss"])
                 closed = True
                 reason = "Trailing/Breakeven SL Hit" if t["tp1_hit"] else "Stop-Loss Hit"
                 events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
+
+            # 2. Check Reverse Proven 1h EMA Crossover Exit
+            elif (
+                (is_long and ema_trends.get(coin) == "BEAR")
+                or ((not is_long) and ema_trends.get(coin) == "BULL")
+            ):
+                pnl = self._book_portion(t, t["remaining_pct"], px)
+                closed = True
+                reason = "Proven 1H EMA Trend Reversal Exit"
+                events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
+
             else:
+                # 3. TP1 (30% Book + Breakeven)
                 tp1_hit = (px >= t["tp1"]) if is_long else (px <= t["tp1"])
                 if not t["tp1_hit"] and tp1_hit:
-                    pnl = self._book_portion(t, 0.40, t["tp1"])
+                    pnl = self._book_portion(t, 0.30, t["tp1"])
                     t["tp1_hit"] = True
                     be_buffer = t["entry"] * 0.0015
                     t["stop_loss"] = round(t["entry"] + be_buffer if is_long else t["entry"] - be_buffer, 6)
-                    events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP1 Hit (40% Booked, SL Safe at Entry)"})
+                    events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP1 Hit (30% Booked, SL Safe at Entry)"})
 
+                # 4. TP2 (35% Book, 35% Runner Left)
                 tp2_hit = (px >= t["tp2"]) if is_long else (px <= t["tp2"])
                 if t["tp1_hit"] and not t["tp2_hit"] and tp2_hit:
-                    pnl = self._book_portion(t, 0.40, t["tp2"])
+                    pnl = self._book_portion(t, 0.35, t["tp2"])
                     t["tp2_hit"] = True
-                    events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP2 Hit (80% Booked, Trailing Runner)"})
+                    events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP2 Hit (65% Booked, Wide Trailing Runner)"})
 
+                # 5. Wide 2.5x ATR(1h) Trailing Stop for Runner
                 if t["tp1_hit"]:
                     if is_long:
-                        trail = round(px - 1.5 * atr, 6)
+                        trail = round(px - 2.5 * atr, 6)
                         if trail > t["stop_loss"]:
                             t["stop_loss"] = trail
                     else:
-                        trail = round(px + 1.5 * atr, 6)
+                        trail = round(px + 2.5 * atr, 6)
                         if trail < t["stop_loss"]:
                             t["stop_loss"] = trail
 
+                # 6. Full TP3 Hit
                 tp3_hit = (px >= t["tp3"]) if is_long else (px <= t["tp3"])
                 if tp3_hit and t["remaining_pct"] > 0:
                     pnl = self._book_portion(t, t["remaining_pct"], t["tp3"])
                     closed = True
-                    events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": "Full TP3 Target Hit"})
+                    events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": "Full TP3 Runner Target Hit"})
 
             if closed:
                 t["closed_at"] = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")

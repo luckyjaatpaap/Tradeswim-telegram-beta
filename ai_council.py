@@ -33,7 +33,6 @@ def _extract_json(text: str) -> dict:
 
 
 def _model_priority(name: str) -> tuple:
-    """Latest active Gemini Flash model ko sabse upar sort karta hai."""
     low = name.lower()
     m = re.search(r"gemini-(\d+(?:\.\d+)?)", low)
     ver = float(m.group(1)) if m else 0.0
@@ -45,7 +44,6 @@ def _model_priority(name: str) -> tuple:
 
 
 async def _discover_models(session: aiohttp.ClientSession) -> list:
-    """Google AI Studio se live active models list nikalta hai (x-goog-api-key header ke saath)."""
     global _discovered_models
     if _discovered_models:
         return _discovered_models
@@ -73,9 +71,6 @@ async def _discover_models(session: aiohttp.ClientSession) -> list:
                     _discovered_models = valid[:10]
                     print(f"[Gemini Active Models] {_discovered_models}")
                     return _discovered_models
-            else:
-                body = await resp.text()
-                print(f"[Gemini Discovery HTTP {resp.status}] {body[:150]}")
     except Exception as e:
         print(f"[Gemini Discovery Warning] {_mask_secret(e)}")
     return []
@@ -120,14 +115,12 @@ async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
                     if resp.status == 200:
                         data = await resp.json()
                         _cached_working_model = model
-                        print(f"[Gemini OK] Active model: {model}")
                         return data["candidates"][0]["content"]["parts"][0]["text"]
                     body = await resp.text()
                     err_txt = f"{model} HTTP {resp.status}: {body[:160]}"
                     if not first_err:
                         first_err = err_txt
                     last_err = err_txt
-                    # Agar 400 nahi hai toh plain retry ka fayda nahi, agle model par jao
                     if resp.status != 400:
                         break
             except Exception as e:
@@ -212,28 +205,36 @@ async def run_ai_council(
     lessons_text = "\n".join(past_lessons[-5:]) if past_lessons else "Abhi koi purani galti nahi hai."
 
     prompt = f"""
-Tum ek elite Crypto Trading AI Council ho (4 Experts: Technical Analyst, Liquidity/Funding Expert, Whale Tracker, Risk Manager).
-Neeche diye gaye LIVE data ko check karo aur strict JSON return karo.
+Tum Tradeswim v3 ke Elite Quant AI Council ho (Trend-Following BTC & ETH Specialist).
+Hamari strategy 9.3 saal ke 79,401 EMA backtest par based hai — hum SIRF proven 1h aur 4h macro trend ke saath trade karte hain, kabhi chop ya against-trend nahi.
 
-LIVE MARKET DATA ({quant['coin']}/USDT):
-- Price: {quant['price']} | ATR(15m): {quant['atr_15m']} | RSI(15m): {quant['rsi_15m']}
-- Regime: {quant['regime']} (ADX: {quant['adx_15m']})
-- EMA20(15m): {quant['ema20_15m']} | EMA50(15m): {quant['ema50_15m']} | EMA50(1h): {quant['ema50_1h']}
+LIVE PROVEN DATA ({quant['coin']}/USDT):
+- Live Price: {quant['price']} | ATR(1h): {quant['atr_1h']} | RSI(1h): {quant['rsi_1h']} | ADX(1h): {quant['adx_1h']}
+- 1H Proven EMA ({quant['ema_fast_1h_period']}/{quant['ema_slow_1h_period']}): Fast={quant['ema_fast_1h']} | Slow={quant['ema_slow_1h']} | Trend={quant['ema_1h_trend']} | Fresh Cross={quant['fresh_cross_1h']}
+- 4H Proven EMA ({quant['ema_fast_4h_period']}/{quant['ema_slow_4h_period']}): Fast={quant['ema_fast_4h']} | Slow={quant['ema_slow_4h']} | Trend={quant['ema_4h_trend']}
+- Dual-Timeframe Alignment: {quant['aligned_bias']} | Regime: {quant['regime']}
+- Distance from Fast 1H EMA: {quant['dist_from_fast_pct']}%
+- Setup Trigger: {quant['setup_trigger']}
 - Liquidity Sweep: {quant['sweep']} | FVG: {quant['fvg']}
 - Funding APR: {quant['funding_apr_pct']}% ({quant['funding_signal']}) | OI Change: {quant['oi_change_pct']}%
-- Top Whales Bias: {quant['whale_bias']}
-- TradingView Consensus: {tv_data}
-- BTC Guard Warning: {quant['btc_guard']}
-- Current Paper Balance: ${balance}
+- Live Whale Orderflow: {quant['whale_bias']}
+- TradingView (1h) Consensus: {tv_data}
+- BTC Macro Guard: {quant['btc_guard']}
+- Current Paper Wallet: ${balance}
 
-PURANI GALTIYON SE SEEKH (Inko repeat mat karna):
+PURANI GALTIYON SE SEEKH:
 {lessons_text}
 
-STRICT RULES:
-1. Agar BTC Guard "BLOCK_ALT_LONGS_BTC_BEARISH" hai toh LONG mat do.
-2. Sirf tab "LONG" ya "SHORT" do jab score >= 75 ho aur Risk:Reward kam se kam 1:2.5 ho. Warna "SKIP" do.
-3. Stop-Loss realistic rakho (1.5x se 2.5x ATR door).
-4. "simple_summary" ko 2-3 chhoti, ekdum aasaan Romanized Hindi lines mein likho — koi bhari jargon nahi, taaki naya banda bhi samajh jaye ki trade kyun le rahe hain.
+STRICT TRADESWIM v3 RULES:
+1. Kabhi bhi 1H Proven EMA Trend ({quant['ema_1h_trend']}) ke against trade mat do. Agar trend BULL hai toh sirf LONG ya SKIP; agar BEAR hai toh sirf SHORT ya SKIP.
+2. Agar BTC Macro Guard "BLOCK_ETH_LONGS_BTC_BEARISH" hai toh ETH LONG mat do; agar "BLOCK_ETH_SHORTS_BTC_BULLISH" hai toh ETH SHORT mat do.
+3. Sirf tab LONG ya SHORT do jab score >= 75 ho (strong 1h/4h alignment ya fresh crossover + healthy whale/momentum confirmation). Warna SKIP do.
+4. Trend-Following SL & Targets rakho:
+   - Stop-Loss: 1.8x se 2.8x ATR(1h) door (taaki normal 1h noise SL na kaate).
+   - TP1: ~1.8x Risk door (30% book + breakeven).
+   - TP2: ~3.2x Risk door (35% book).
+   - TP3: ~5.0x Risk door (35% runner target).
+5. "simple_summary" ko 2-3 chhoti, ekdum aasaan Romanized Hindi lines mein likho.
 
 Return ONLY valid JSON:
 {{
@@ -264,6 +265,6 @@ Is trade se 1 chhota aur practical lesson (max 20 words, simple Hinglish) JSON m
 """
     try:
         res = await ask_ai_json(session, prompt)
-        return f"[{trade['coin']} {trade['side']}] {res.get('lesson', 'Discipline maintain rakho.')}"
+        return f"[{trade['coin']} {trade['side']}] {res.get('lesson', 'Trend ke saath discipline rakho.')}"
     except Exception:
         return f"[{trade['coin']}] Trade closed ({reason}), PnL: ${trade['realized_pnl']}"

@@ -11,8 +11,9 @@ from config import (
     WATCHLIST,
     PRIMARY_TF,
     TREND_TF,
-    EMA_FAST,
-    EMA_SLOW,
+    PRIMARY_CANDLE_LIMIT,
+    TREND_CANDLE_LIMIT,
+    COIN_EMA_CONFIG,
     STARTING_CAPITAL,
     TELEGRAM_BOT_TOKEN,
     ALLOWED_CHAT_IDS,
@@ -22,7 +23,7 @@ from config import (
     PORT,
 )
 from data_feed import MarketDataFeed
-from quant_engine import analyze_coin
+from quant_engine import analyze_coin, get_coin_ema_pair
 from tv_and_charts import (
     fmt_price,
     fmt_pnl,
@@ -37,6 +38,8 @@ from ai_council import run_ai_council, generate_postmortem_lesson
 feed = MarketDataFeed()
 paper = PaperTradingEngine()
 last_scan_cache = {}
+last_ai_call_ts = {}
+last_cross_alerted = {}
 last_update_id = 0
 auto_scan_enabled = True
 
@@ -45,6 +48,42 @@ def safe_err_text(err) -> str:
     raw = str(err) or type(err).__name__
     masked = re.sub(r"key=[^&'\"\s]+", "key=***HIDDEN***", raw)
     return html.escape(masked[:220])
+
+
+def validate_ai_plan(plan: dict, quant: dict) -> tuple:
+    """Hard code-level guard taaki AI kabhi proven trend ke against ya galat SL na bheje."""
+    dec = plan.get("decision")
+    score = int(plan.get("score", 0) or 0)
+    if dec not in ("LONG", "SHORT") or score < 75:
+        return False, "Score < 75 ya SKIP"
+
+    # Must match proven 1h EMA trend
+    if dec == "LONG" and quant["ema_1h_trend"] != "BULL":
+        return False, "Blocked: 1H Proven EMA Trend BEAR hai"
+    if dec == "SHORT" and quant["ema_1h_trend"] != "BEAR":
+        return False, "Blocked: 1H Proven EMA Trend BULL hai"
+
+    # Must respect BTC Macro Guard on ETH
+    if quant["coin"] == "ETH":
+        if dec == "LONG" and quant["btc_guard"] == "BLOCK_ETH_LONGS_BTC_BEARISH":
+            return False, "Blocked: BTC Macro Guard BEARISH"
+        if dec == "SHORT" and quant["btc_guard"] == "BLOCK_ETH_SHORTS_BTC_BULLISH":
+            return False, "Blocked: BTC Macro Guard BULLISH"
+
+    px = float(quant["price"])
+    sl = float(plan.get("stop_loss", 0) or 0)
+    tp1 = float(plan.get("tp1", 0) or 0)
+    tp2 = float(plan.get("tp2", 0) or 0)
+    tp3 = float(plan.get("tp3", 0) or 0)
+
+    if dec == "LONG":
+        if not (0 < sl < px < tp1 < tp2 < tp3):
+            return False, "Invalid LONG SL/TP order"
+    else:
+        if not (sl > px > tp1 > tp2 > tp3 > 0):
+            return False, "Invalid SHORT SL/TP order"
+
+    return True, "OK"
 
 
 # ================= TELEGRAM MULTI-USER HELPERS =================
@@ -168,7 +207,7 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
             form = aiohttp.FormData()
             form.add_field("chat_id", cid)
             form.add_field("title", title)
-            form.add_field("performer", "Tradeswim v2")
+            form.add_field("performer", "Tradeswim v3")
             form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
             await session.post(url, data=form, timeout=20)
         except Exception as e:
@@ -177,8 +216,8 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
 
 async def register_bot_commands(session: aiohttp.ClientSession):
     commands = [
-        {"command": "menu", "description": "🏠 Tradeswim v2 Command Center"},
-        {"command": "scan", "description": "📊 BTC & ETH Live Market Radar"},
+        {"command": "menu", "description": "🏠 Tradeswim v3 Command Center"},
+        {"command": "scan", "description": "📊 BTC & ETH Proven 1H/4H Radar"},
         {"command": "wallet", "description": "💼 $1,000 Paper Wallet Scorecard"},
         {"command": "whales", "description": "🐋 BTC & ETH Live Whale Flow"},
     ]
@@ -218,15 +257,20 @@ def main_menu_view() -> tuple:
     s = paper.get_stats()
     pct_sign = "+" if s["total_pnl_pct"] >= 0 else ""
     mode = "🟢 AUTO-SNIPER ON" if auto_scan_enabled else "⏸ AUTO-SNIPER PAUSED"
-    frozen = "❄️ KILL-SWITCH ACTIVE" if time.time() < paper.state["freeze_until"] else "✅ READY"
+    frozen = "❄️ KILL-SWITCH" if time.time() < paper.state["freeze_until"] else "✅ READY"
+    cloud_txt = "☁️ Cloud Sync ON" if paper.cloud_connected else "💾 Local Only"
+
+    btc_1h = COIN_EMA_CONFIG["BTC"]["1h"]
+    eth_1h = COIN_EMA_CONFIG["ETH"]["1h"]
 
     text = (
-        f"🤖 <b>TRADESWIM v2 — BTC & ETH SNIPER</b>\n"
+        f"🤖 <b>TRADESWIM v3 — RESEARCH-PROVEN SNIPER</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💵 <b>Paper Wallet:</b> <code>${s['balance']:,.2f}</code> ({pct_sign}{s['total_pnl_pct']}%)\n"
         f"⚡ <b>Open Trades:</b> {s['open_count']}  |  🏆 <b>Win Rate:</b> {s['win_rate']}%\n"
-        f"🎯 <b>Focus:</b> BTC • ETH  |  📈 <b>EMA:</b> {EMA_FAST}/{EMA_SLOW}\n"
-        f"🛡 <b>Shield:</b> Correlation Lock ON\n"
+        f"📈 <b>BTC Engine:</b> 1H EMA {btc_1h[0]}/{btc_1h[1]} • 4H 11/102\n"
+        f"📈 <b>ETH Engine:</b> 1H EMA {eth_1h[0]}/{eth_1h[1]} • 4H 2/169\n"
+        f"🛡 <b>Guards:</b> Correlation Lock • {cloud_txt}\n"
         f"📡 <b>Status:</b> {mode} ({frozen})\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👇 Neeche kisi bhi button par tap karo:"
@@ -234,7 +278,7 @@ def main_menu_view() -> tuple:
     kb = {
         "inline_keyboard": [
             [
-                {"text": "📊 Live Market Radar", "callback_data": "menu:radar"},
+                {"text": "📊 Live 1H/4H Radar", "callback_data": "menu:radar"},
                 {"text": "📈 Charts & AI Sniper", "callback_data": "menu:coins"},
             ],
             [
@@ -252,8 +296,8 @@ def main_menu_view() -> tuple:
 
 def coins_menu_view() -> tuple:
     text = (
-        "📈 <b>CHARTS & ON-DEMAND AI SNIPER (v2)</b>\n\n"
-        "Kis coin ka live HD chart aur AI Council verdict dekhna hai?\n"
+        "📈 <b>PROVEN CHARTS & AI SNIPER (v3)</b>\n\n"
+        "Kis coin ka 1H/4H research-proven chart aur AI Council verdict dekhna hai?\n"
         "👇 Coin choose karo:"
     )
     kb = {
@@ -269,31 +313,33 @@ def coins_menu_view() -> tuple:
 
 
 def single_coin_menu_view(coin: str) -> tuple:
+    f1, s1 = get_coin_ema_pair(coin, "1h")
+    f4, s4 = get_coin_ema_pair(coin, "4h")
     cached = last_scan_cache.get(coin)
     if cached:
         q = cached["quant"]
         tv = cached["tv"]
         info = (
             f"💵 <b>Price:</b> {fmt_price(q['price'])}\n"
-            f"📊 <b>Trend:</b> {q['regime']} (RSI: {q['rsi_15m']})\n"
-            f"📺 <b>TradingView:</b> {tv['rating']}\n"
-            f"🐋 <b>Whales:</b> {q['whale_bias']['net_bias']}\n"
+            f"📈 <b>1H EMA ({f1}/{s1}):</b> {q['ema_1h_trend']}  |  <b>4H ({f4}/{s4}):</b> {q['ema_4h_trend']}\n"
+            f"🎯 <b>Alignment:</b> {q['aligned_bias']} (RSI: {q['rsi_1h']} | ADX: {q['adx_1h']})\n"
+            f"📺 <b>TradingView (1H):</b> {tv['rating']}  |  🐋 <b>Whales:</b> {q['whale_bias']['net_bias']}\n"
         )
     else:
-        info = "Live data button dabate hi fetch hoga.\n"
+        info = f"Proven EMAs: 1H ({f1}/{s1}) • 4H ({f4}/{s4})\nLive data button dabate hi fetch hoga.\n"
 
     text = (
-        f"🎯 <b>{coin}/USDT — SNIPER HUB</b>\n"
+        f"🎯 <b>{coin}/USDT — v3 SNIPER HUB</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{info}"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"👇 Andar ka action select karo:"
+        f"👇 Action select karo:"
     )
     kb = {
         "inline_keyboard": [
             [
-                {"text": "📊 15m Chart", "callback_data": f"chart:{coin}:15m"},
-                {"text": "📊 1H Chart", "callback_data": f"chart:{coin}:1h"},
+                {"text": f"📊 1H Chart ({f1}/{s1})", "callback_data": f"chart:{coin}:1h"},
+                {"text": f"📊 4H Chart ({f4}/{s4})", "callback_data": f"chart:{coin}:4h"},
             ],
             [
                 {"text": f"🧠 Ask AI Council ({coin} Plan)", "callback_data": f"askai:{coin}"},
@@ -341,9 +387,10 @@ def wallet_menu_view() -> tuple:
 def controls_menu_view() -> tuple:
     toggle_lbl = "⏸ Pause Auto-Scanner" if auto_scan_enabled else "▶️ Resume Auto-Scanner"
     text = (
-        f"⚙️ <b>BOT CONTROLS & ALERT TUNES</b>\n\n"
+        f"⚙️ <b>TRADESWIM v3 CONTROLS</b>\n\n"
         f"👥 <b>Authorized Users:</b> {len(ALLOWED_CHAT_IDS)}\n"
-        f"Yahan se tunes test karo, auto-scanner pause karo, ya $1,000 test wallet reset karo:"
+        f"☁️ <b>Supabase Sync:</b> {'Connected' if paper.cloud_connected else 'Not Connected (Env check karo)'}\n"
+        f"Yahan se tunes test karo, scanner pause karo, ya wallet reset karo:"
     )
     kb = {
         "inline_keyboard": [
@@ -375,9 +422,13 @@ async def monitor_open_trades(session: aiohttp.ClientSession):
 
     snapshot = await feed.fetch_market_snapshot(session)
     prices = {c: d["price"] for c, d in snapshot.items()}
-    atrs = {c: last_scan_cache.get(c, {}).get("atr_15m", prices[c] * 0.005) for c in prices}
+    atrs = {c: last_scan_cache.get(c, {}).get("atr_1h", prices[c] * 0.01) for c in prices}
+    ema_trends = {
+        c: last_scan_cache.get(c, {}).get("quant", {}).get("ema_1h_trend")
+        for c in prices
+    }
 
-    events = paper.update_positions(prices, atrs)
+    events = paper.update_positions(prices, atrs, ema_trends=ema_trends)
     if not events:
         return
 
@@ -421,25 +472,28 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
     snapshot = await feed.fetch_market_snapshot(session)
     whales = await feed.fetch_whale_bias(session)
 
-    btc_15m = await feed.fetch_candles(session, "BTC", PRIMARY_TF, 120)
-    btc_1h = await feed.fetch_candles(session, "BTC", TREND_TF, 80)
-    btc_q = analyze_coin("BTC", btc_15m, btc_1h, snapshot["BTC"], whales["BTC"], "NEUTRAL")
-    btc_trend = btc_q["regime"]
+    btc_1h = await feed.fetch_candles(session, "BTC", PRIMARY_TF, PRIMARY_CANDLE_LIMIT)
+    btc_4h = await feed.fetch_candles(session, "BTC", TREND_TF, TREND_CANDLE_LIMIT)
+    btc_q = analyze_coin("BTC", btc_1h, btc_4h, snapshot["BTC"], whales["BTC"], "MIXED")
+    btc_bias = btc_q["aligned_bias"]
 
-    lines = ["📊 <b>BTC & ETH LIVE MARKET RADAR</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    lines = ["📊 <b>TRADESWIM v3 — PROVEN 1H/4H RADAR</b>", "━━━━━━━━━━━━━━━━━━━━"]
 
     for coin in WATCHLIST:
-        c15 = btc_15m if coin == "BTC" else await feed.fetch_candles(session, coin, PRIMARY_TF, 120)
-        c1h = btc_1h if coin == "BTC" else await feed.fetch_candles(session, coin, TREND_TF, 80)
+        c1h = btc_1h if coin == "BTC" else await feed.fetch_candles(session, coin, PRIMARY_TF, PRIMARY_CANDLE_LIMIT)
+        c4h = btc_4h if coin == "BTC" else await feed.fetch_candles(session, coin, TREND_TF, TREND_CANDLE_LIMIT)
         tv = await fetch_tv_consensus(session, coin, PRIMARY_TF)
-        q = btc_q if coin == "BTC" else analyze_coin(coin, c15, c1h, snapshot[coin], whales[coin], btc_trend)
+        q = btc_q if coin == "BTC" else analyze_coin(coin, c1h, c4h, snapshot[coin], whales[coin], btc_bias)
 
-        last_scan_cache[coin] = {"quant": q, "tv": tv, "candles_15m": c15, "atr_15m": q["atr_15m"]}
+        last_scan_cache[coin] = {"quant": q, "tv": tv, "candles_1h": c1h, "atr_1h": q["atr_1h"]}
 
-        mood = "🟢 Up" if q["regime"] == "TRENDING_UP" else "🔴 Down" if q["regime"] == "TRENDING_DOWN" else "⚪ Sideways"
+        align_icon = "🟢" if q["aligned_bias"] == "BULLISH" else "🔴" if q["aligned_bias"] == "BEARISH" else "⚪"
+        cross_tag = f" ⚡ {q['fresh_cross_1h']}" if q["fresh_cross_1h"] != "NONE" else ""
         lines.append(
-            f"<b>{coin}</b>  <code>{fmt_price(q['price'])}</code>\n"
-            f"   {mood}  •  TV: <b>{tv['rating']}</b>  •  🐋 {whales[coin]['net_bias']}"
+            f"<b>{coin}</b>  <code>{fmt_price(q['price'])}</code>{cross_tag}\n"
+            f"   {align_icon} 1H({q['ema_fast_1h_period']}/{q['ema_slow_1h_period']}): <b>{q['ema_1h_trend']}</b> • "
+            f"4H({q['ema_fast_4h_period']}/{q['ema_slow_4h_period']}): <b>{q['ema_4h_trend']}</b>\n"
+            f"   📺 TV: <b>{tv['rating']}</b> • 🐋 {whales[coin]['net_bias']} • ADX: {q['adx_1h']}"
         )
 
         if execute_trades and q["should_call_ai"]:
@@ -447,32 +501,45 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
             if not allowed:
                 continue
 
+            # Smart 45-minute cooldown per coin unless a brand new confirmed 1h crossover arrived
+            now_ts = time.time()
+            is_new_cross = q["cross_ts"] > 0 and q["cross_ts"] != last_cross_alerted.get(coin)
+            if (not is_new_cross) and (now_ts - last_ai_call_ts.get(coin, 0) < 2700):
+                continue
+
+            last_ai_call_ts[coin] = now_ts
+            if is_new_cross:
+                last_cross_alerted[coin] = q["cross_ts"]
+
             ai_plan = await run_ai_council(session, q, tv, paper.state["lessons"], paper.state["balance"])
-            decision = ai_plan.get("decision")
-            if decision in ("LONG", "SHORT") and int(ai_plan.get("score", 0)) >= 75:
-                # v2 Correlation Lock check before opening trade
-                allowed_side, _ = paper.can_open_trade(coin, side=decision)
-                if not allowed_side:
-                    continue
+            is_valid, _ = validate_ai_plan(ai_plan, q)
+            if not is_valid:
+                continue
 
-                trade = paper.open_trade(ai_plan, q["price"])
-                await paper.save(session)
+            decision = ai_plan["decision"]
+            allowed_side, _ = paper.can_open_trade(coin, side=decision)
+            if not allowed_side:
+                continue
 
-                chart_png = render_trade_chart(coin, c15, tv, signal=ai_plan, quant=q, timeframe=PRIMARY_TF)
-                dir_emoji = "🚀 BUY / LONG" if trade["side"] == "LONG" else "📉 SELL / SHORT"
-                caption = (
-                    f"<b>{dir_emoji}: {coin}/USDT</b>  (Score: {trade['score']}/100)\n\n"
-                    f"📍 <b>Entry:</b> {fmt_price(trade['entry'])}\n"
-                    f"🛡 <b>Stop-Loss:</b> {fmt_price(trade['stop_loss'])}\n"
-                    f"🎯 <b>Targets:</b>\n"
-                    f"  • TP1 (40%): {fmt_price(trade['tp1'])}\n"
-                    f"  • TP2 (40%): {fmt_price(trade['tp2'])}\n"
-                    f"  • TP3 (20%): {fmt_price(trade['tp3'])}\n\n"
-                    f"💼 <b>$1,000 Plan:</b> Margin ${trade['margin']} ({trade['leverage']}x) | Risk: ${trade['risk_usd']}\n\n"
-                    f"🧠 <b>Simple Reason:</b>\n{ai_plan['simple_summary']}"
-                )
-                kb = {"inline_keyboard": [[{"text": "💼 View Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
-                await tg_send_photo(session, chart_png, caption, ALLOWED_CHAT_IDS, reply_markup=kb)
+            trade = paper.open_trade(ai_plan, q["price"])
+            await paper.save(session)
+
+            chart_png = render_trade_chart(coin, c1h, tv, signal=ai_plan, quant=q, timeframe=PRIMARY_TF)
+            dir_emoji = "🚀 BUY / LONG" if trade["side"] == "LONG" else "📉 SELL / SHORT"
+            caption = (
+                f"<b>{dir_emoji}: {coin}/USDT</b>  (Score: {trade['score']}/100)\n"
+                f"🎯 <b>Trigger:</b> {q['setup_trigger']}\n\n"
+                f"📍 <b>Entry:</b> {fmt_price(trade['entry'])}\n"
+                f"🛡 <b>Stop-Loss:</b> {fmt_price(trade['stop_loss'])}\n"
+                f"🎯 <b>Trend-Runner Targets:</b>\n"
+                f"  • TP1 (30% + BE): {fmt_price(trade['tp1'])}\n"
+                f"  • TP2 (35% Book): {fmt_price(trade['tp2'])}\n"
+                f"  • TP3 (35% Runner): {fmt_price(trade['tp3'])}\n\n"
+                f"💼 <b>$1,000 Plan:</b> Margin ${trade['margin']} ({trade['leverage']}x) | Risk: ${trade['risk_usd']}\n\n"
+                f"🧠 <b>Simple Reason:</b>\n{ai_plan['simple_summary']}"
+            )
+            kb = {"inline_keyboard": [[{"text": "💼 View Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
+            await tg_send_photo(session, chart_png, caption, ALLOWED_CHAT_IDS, reply_markup=kb)
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append(f"🕒 Updated: {datetime.now(timezone.utc).strftime('%H:%M UTC')}")
@@ -516,7 +583,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:radar":
-        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>BTC & ETH live scan ho rahe hain...</b> (2-4 sec)")
+        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>BTC & ETH 1H/4H proven radar scan ho raha hai...</b>")
         target_id = panel.get("result", {}).get("message_id") or msg_id
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {
@@ -560,15 +627,17 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
 
     elif data.startswith("chart:"):
         _, coin, tf = data.split(":")
-        loading = await tg_send_text(session, f"📊 <b>{coin} ({tf.upper()})</b> HD chart load ho raha hai...", chat_id)
+        loading = await tg_send_text(session, f"📊 <b>{coin} ({tf.upper()})</b> HD proven chart load ho raha hai...", chat_id)
         loading_id = loading.get("result", {}).get("message_id")
 
-        candles = await feed.fetch_candles(session, coin, tf, 120)
+        lim = PRIMARY_CANDLE_LIMIT if tf.lower() == "1h" else TREND_CANDLE_LIMIT
+        candles = await feed.fetch_candles(session, coin, tf, lim)
         tv = await fetch_tv_consensus(session, coin, tf)
-        q = last_scan_cache.get(coin, {}).get("quant") if tf == "15m" else None
+        q = last_scan_cache.get(coin, {}).get("quant") if tf.lower() == "1h" else None
         png = render_trade_chart(coin, candles, tv, quant=q, timeframe=tf)
 
-        other_tf = "1h" if tf == "15m" else "15m"
+        fp, sp = get_coin_ema_pair(coin, tf)
+        other_tf = "4h" if tf.lower() == "1h" else "1h"
         kb = {
             "inline_keyboard": [
                 [
@@ -584,7 +653,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_send_photo(
             session,
             png,
-            f"📊 <b>{coin}/USDT ({tf.upper()}) Live Chart</b>\n"
+            f"📊 <b>{coin}/USDT ({tf.upper()}) — Proven EMA {fp}/{sp}</b>\n"
             f"💵 Price: <code>{fmt_price(candles[-1]['c'])}</code>  |  📺 TV ({tf.upper()}): <b>{tv['rating']}</b>",
             chat_id,
             reply_markup=kb,
@@ -593,27 +662,29 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
 
     elif data.startswith("askai:"):
         coin = data.split(":")[1]
-        panel = await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI Council {coin}/USDT analyse kar raha hai...</b> (5 sec)")
+        panel = await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI Council {coin}/USDT (1H/4H Proven Engine) check kar raha hai...</b>")
         target_msg_id = panel.get("result", {}).get("message_id") or msg_id
 
         try:
             snapshot = await feed.fetch_market_snapshot(session)
             whales = await feed.fetch_whale_bias(session)
-            c15 = await feed.fetch_candles(session, coin, PRIMARY_TF, 120)
-            c1h = await feed.fetch_candles(session, coin, TREND_TF, 80)
+            c1h = await feed.fetch_candles(session, coin, PRIMARY_TF, PRIMARY_CANDLE_LIMIT)
+            c4h = await feed.fetch_candles(session, coin, TREND_TF, TREND_CANDLE_LIMIT)
             tv = await fetch_tv_consensus(session, coin, PRIMARY_TF)
-            btc_trend = last_scan_cache.get("BTC", {}).get("quant", {}).get("regime", "NEUTRAL")
-            q = analyze_coin(coin, c15, c1h, snapshot[coin], whales[coin], btc_trend)
-            last_scan_cache[coin] = {"quant": q, "tv": tv, "candles_15m": c15, "atr_15m": q["atr_15m"]}
+            btc_bias = last_scan_cache.get("BTC", {}).get("quant", {}).get("aligned_bias", "MIXED")
+            q = analyze_coin(coin, c1h, c4h, snapshot[coin], whales[coin], btc_bias)
+            last_scan_cache[coin] = {"quant": q, "tv": tv, "candles_1h": c1h, "atr_1h": q["atr_1h"]}
 
             plan = await run_ai_council(session, q, tv, paper.state["lessons"], paper.state["balance"])
             dec = plan.get("decision", "SKIP")
             badge = "🚀 LONG" if dec == "LONG" else "📉 SHORT" if dec == "SHORT" else "⏳ WAIT / SKIP"
             txt = (
-                f"🧠 <b>AI COUNCIL LIVE VERDICT — {coin}/USDT</b>\n"
+                f"🧠 <b>AI COUNCIL v3 VERDICT — {coin}/USDT</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📌 <b>Advice:</b> {badge}  (Score: {plan.get('score', 0)}/100)\n"
-                f"💵 <b>Live Price:</b> {fmt_price(q['price'])}  |  📺 <b>TV:</b> {tv['rating']}\n"
+                f"💵 <b>Price:</b> {fmt_price(q['price'])}  |  📺 <b>TV(1H):</b> {tv['rating']}\n"
+                f"📈 <b>1H EMA ({q['ema_fast_1h_period']}/{q['ema_slow_1h_period']}):</b> {q['ema_1h_trend']}  |  "
+                f"<b>4H ({q['ema_fast_4h_period']}/{q['ema_slow_4h_period']}):</b> {q['ema_4h_trend']}\n"
             )
             if dec in ("LONG", "SHORT"):
                 txt += (
@@ -629,7 +700,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         kb = {
             "inline_keyboard": [
                 [
-                    {"text": f"📊 {coin} 15m Chart", "callback_data": f"chart:{coin}:15m"},
+                    {"text": f"📊 {coin} 1H Chart", "callback_data": f"chart:{coin}:1h"},
                     {"text": "🔙 Back", "callback_data": f"coin:{coin}"},
                 ],
                 [{"text": "🏠 Main Menu", "callback_data": "menu:home"}],
@@ -640,7 +711,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
     elif data == "wallet:open":
         trades = paper.state["open_trades"]
         if not trades:
-            body = "Abhi koi active trade nahi chal raha (Sniper A+ setup ka wait kar raha hai)."
+            body = "Abhi koi active trade nahi chal raha (Tradeswim v3 proven 1H/4H setup ka wait kar raha hai)."
         else:
             body = "\n\n".join(
                 f"⚡ <b>{t['coin']} {t['side']} ({t['leverage']}x)</b>\n"
@@ -725,7 +796,7 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
     if not _is_authorized(chat_id):
         await tg_send_text(
             session,
-            f"🔒 <b>Yeh private Tradeswim v2 Bot hai.</b>\n\n"
+            f"🔒 <b>Yeh private Tradeswim v3 Bot hai.</b>\n\n"
             f"Access ke liye apni yeh Chat ID bot owner ko bhejo:\n<code>{chat_id}</code>",
             chat_id,
         )
@@ -742,7 +813,7 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
         await tg_send_text(session, txt, chat_id, kb)
 
     elif cmd == "/scan":
-        loading = await tg_send_text(session, "🔍 BTC & ETH live scan ho rahe hain...", chat_id)
+        loading = await tg_send_text(session, "🔍 BTC & ETH 1H/4H proven radar scan ho raha hai...", chat_id)
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {"inline_keyboard": [[{"text": "📈 Charts & AI Sniper", "callback_data": "menu:coins"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
         await tg_send_text(session, radar_txt, chat_id, kb)
@@ -804,7 +875,15 @@ async def market_scanner_loop(session: aiohttp.ClientSession):
 
 async def health_handler(request):
     s = paper.get_stats()
-    return web.json_response({"status": "alive", "version": "v2-btc-eth", "wallet_usd": s["balance"], "open_trades": s["open_count"]})
+    return web.json_response(
+        {
+            "status": "alive",
+            "version": "v3-research-proven",
+            "cloud_sync": paper.cloud_connected,
+            "wallet_usd": s["balance"],
+            "open_trades": s["open_count"],
+        }
+    )
 
 
 async def start_server():
@@ -815,13 +894,18 @@ async def start_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"[Server] Tradeswim v2 running on port {PORT}")
+    print(f"[Server] Tradeswim v3 running on port {PORT}")
 
     async with aiohttp.ClientSession() as session:
         await paper.load(session)
         await register_bot_commands(session)
         txt, kb = main_menu_view()
-        await tg_send_text(session, "🟢 <b>Tradeswim v2 (BTC & ETH) Upgraded & Online!</b>\n\n" + txt, ALLOWED_CHAT_IDS, reply_markup=kb)
+        await tg_send_text(
+            session,
+            "🟢 <b>Tradeswim v3 (Research-Proven BTC & ETH) Online!</b>\n\n" + txt,
+            ALLOWED_CHAT_IDS,
+            reply_markup=kb,
+        )
 
         await asyncio.gather(
             telegram_ui_loop(session),

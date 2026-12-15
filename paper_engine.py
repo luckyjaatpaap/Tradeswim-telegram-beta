@@ -37,7 +37,6 @@ class PaperTradingEngine:
         }
 
     async def load(self, session: aiohttp.ClientSession):
-        """Cloud (Supabase) se state load karta hai, warna local JSON fallback."""
         if SUPABASE_URL and SUPABASE_KEY:
             try:
                 url = f"{SUPABASE_URL}/rest/v1/bot_state?id=eq.1&select=payload"
@@ -93,8 +92,8 @@ class PaperTradingEngine:
             self.state["daily_start_balance"] = self.state["balance"]
             self.state["consecutive_losses"] = 0
 
-    def can_open_trade(self, coin: str) -> tuple:
-        """Feature #3: Daily Drawdown Kill-Switch + Max Open Trades check."""
+    def can_open_trade(self, coin: str, side: str = None) -> tuple:
+        """Kill-Switch + Max Open Trades + v2 Correlation Lock (no same-side double risk)."""
         self._roll_day_if_needed()
         now = time.time()
         if now < self.state["freeze_until"]:
@@ -107,6 +106,8 @@ class PaperTradingEngine:
         for t in self.state["open_trades"]:
             if t["coin"] == coin:
                 return False, f"{coin} mein trade already chal raha hai"
+            if side and t["side"] == side:
+                return False, f"Correlation Lock: {t['coin']} mein {side} already active hai"
 
         daily_dd = (self.state["daily_start_balance"] - self.state["balance"]) / max(
             self.state["daily_start_balance"], 1.0
@@ -118,18 +119,16 @@ class PaperTradingEngine:
         return True, "OK"
 
     def open_trade(self, signal: dict, live_price: float) -> dict:
-        """Feature #8 (Dynamic Risk Sizing) + Feature #10 (Real Fee & Slippage)."""
         side = signal["decision"]
         score = int(signal["score"])
         risk_pct = HIGH_CONV_RISK_PCT if score >= 85 else BASE_RISK_PCT
         risk_usd = self.state["balance"] * risk_pct
 
-        # Realistic entry slippage
         fill_price = live_price * (1 + SLIPPAGE_RATE) if side == "LONG" else live_price * (1 - SLIPPAGE_RATE)
         sl = float(signal["stop_loss"])
         sl_dist = abs(fill_price - sl) / fill_price
         if sl_dist < 0.004:
-            sl_dist = 0.004  # Min 0.4% safety buffer
+            sl_dist = 0.004
 
         notional = min(risk_usd / sl_dist, self.state["balance"] * MAX_LEVERAGE)
         leverage = round(max(1.0, min(MAX_LEVERAGE, notional / max(self.state["balance"] * 0.4, 1.0))), 1)
@@ -166,7 +165,6 @@ class PaperTradingEngine:
         return trade
 
     def _book_portion(self, trade: dict, portion: float, raw_price: float) -> float:
-        """Portion (0.4 / 0.2 / remaining) ko realistic slippage & fee ke saath close karta hai."""
         side = trade["side"]
         exit_px = raw_price * (1 - SLIPPAGE_RATE) if side == "LONG" else raw_price * (1 + SLIPPAGE_RATE)
         close_notional = trade["notional"] * portion
@@ -191,7 +189,6 @@ class PaperTradingEngine:
         return net_pnl
 
     def update_positions(self, prices: dict, atrs: dict) -> list:
-        """Feature #4: TP1 Auto-Breakeven, TP2 ATR Trailing SL, aur SL execution."""
         events = []
         still_open = []
 
@@ -206,7 +203,6 @@ class PaperTradingEngine:
             atr = atrs.get(coin, px * 0.005)
             closed = False
 
-            # 1. Check Stop-Loss Hit
             sl_hit = (px <= t["stop_loss"]) if is_long else (px >= t["stop_loss"])
             if sl_hit:
                 pnl = self._book_portion(t, t["remaining_pct"], t["stop_loss"])
@@ -214,24 +210,20 @@ class PaperTradingEngine:
                 reason = "Trailing/Breakeven SL Hit" if t["tp1_hit"] else "Stop-Loss Hit"
                 events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
             else:
-                # 2. Check TP1 (Book 40% + Move SL to Breakeven)
                 tp1_hit = (px >= t["tp1"]) if is_long else (px <= t["tp1"])
                 if not t["tp1_hit"] and tp1_hit:
                     pnl = self._book_portion(t, 0.40, t["tp1"])
                     t["tp1_hit"] = True
-                    # Move SL to Entry + fee cover
                     be_buffer = t["entry"] * 0.0015
                     t["stop_loss"] = round(t["entry"] + be_buffer if is_long else t["entry"] - be_buffer, 6)
                     events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP1 Hit (40% Booked, SL Safe at Entry)"})
 
-                # 3. Check TP2 (Book 40% + Activate ATR Trailing SL)
                 tp2_hit = (px >= t["tp2"]) if is_long else (px <= t["tp2"])
                 if t["tp1_hit"] and not t["tp2_hit"] and tp2_hit:
                     pnl = self._book_portion(t, 0.40, t["tp2"])
                     t["tp2_hit"] = True
                     events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP2 Hit (80% Booked, Trailing Runner)"})
 
-                # 4. ATR Trailing SL update after TP1
                 if t["tp1_hit"]:
                     if is_long:
                         trail = round(px - 1.5 * atr, 6)
@@ -242,7 +234,6 @@ class PaperTradingEngine:
                         if trail < t["stop_loss"]:
                             t["stop_loss"] = trail
 
-                # 5. Check TP3 (Full Runner Close)
                 tp3_hit = (px >= t["tp3"]) if is_long else (px <= t["tp3"])
                 if tp3_hit and t["remaining_pct"] > 0:
                     pnl = self._book_portion(t, t["remaining_pct"], t["tp3"])

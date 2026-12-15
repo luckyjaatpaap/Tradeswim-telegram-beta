@@ -12,23 +12,24 @@ GATE_API_URL = "https://api.gateio.ws/api/v4"
 INTERVAL_MS = {
     "5m": 5 * 60 * 1000,
     "15m": 15 * 60 * 1000,
+    "30m": 30 * 60 * 1000,
     "1h": 60 * 60 * 1000,
     "4h": 4 * 60 * 60 * 1000,
+    "1d": 24 * 60 * 60 * 1000,
 }
 
 OKX_BAR_MAP = {
     "5m": "5m",
     "15m": "15m",
+    "30m": "30m",
     "1h": "1H",
     "4h": "4H",
+    "1d": "1D",
 }
 
 WHALE_ORDER_MIN_USD = {
     "BTC": 5000.0,
     "ETH": 4000.0,
-    "SOL": 2000.0,
-    "BNB": 1500.0,
-    "XRP": 1500.0,
 }
 
 
@@ -183,44 +184,75 @@ class MarketDataFeed:
             except Exception:
                 return await self._fetch_okx_snapshot_fallback(session)
 
-    async def fetch_candles(
-        self, session: aiohttp.ClientSession, coin: str, interval: str = "15m", limit: int = 120
+    async def _fetch_okx_candles_paginated(
+        self, session: aiohttp.ClientSession, coin: str, interval: str, limit: int
     ) -> list:
-        """Primary: OKX (Fast, zero geo-block) | Fallback 1: Binance Data Vision | Fallback 2: Hyperliquid."""
-        try:
-            params = {
-                "instId": f"{coin}-USDT",
-                "bar": OKX_BAR_MAP.get(interval, "15m"),
-                "limit": str(min(limit, 100)),
-            }
-            async with session.get(f"{OKX_API_URL}/market/candles", params=params, timeout=10) as resp:
-                if resp.status == 200:
+        """OKX multi-page candle fetch taaki 600-1000 candles mil sakein (for EMA 419/482)."""
+        bar = OKX_BAR_MAP.get(interval, "1H")
+        collected = []
+        seen_ts = set()
+        after_ts = None
+
+        for page in range(5):
+            if len(collected) >= limit:
+                break
+            endpoint = "/market/candles" if page == 0 else "/market/history-candles"
+            params = {"instId": f"{coin}-USDT", "bar": bar, "limit": "300" if page == 0 else "100"}
+            if after_ts:
+                params["after"] = str(after_ts)
+            try:
+                async with session.get(f"{OKX_API_URL}{endpoint}", params=params, timeout=10) as resp:
+                    if resp.status != 200:
+                        break
                     data = await resp.json()
                     rows = data.get("data", [])
-                    if rows:
-                        rows.reverse()
-                        return [
-                            {
-                                "t": int(c[0]),
-                                "o": float(c[1]),
-                                "h": float(c[2]),
-                                "l": float(c[3]),
-                                "c": float(c[4]),
-                                "v": float(c[5]),
-                            }
-                            for c in rows
-                        ]
-        except Exception:
-            pass
+                    if not rows:
+                        break
+                    for c in rows:
+                        ts = int(c[0])
+                        if ts not in seen_ts:
+                            seen_ts.add(ts)
+                            collected.append(
+                                {
+                                    "t": ts,
+                                    "o": float(c[1]),
+                                    "h": float(c[2]),
+                                    "l": float(c[3]),
+                                    "c": float(c[4]),
+                                    "v": float(c[5]),
+                                }
+                            )
+                    after_ts = rows[-1][0]
+            except Exception:
+                break
 
+        collected.sort(key=lambda x: x["t"])
+        return collected[-limit:]
+
+    async def fetch_candles(
+        self, session: aiohttp.ClientSession, coin: str, interval: str = "1h", limit: int = 1000
+    ) -> list:
+        """
+        Deep 1000-candle fetcher for exact EMA 419 / EMA 482 warmup.
+        Primary: Binance Data Vision (1000 in 1 call)
+        Fallback 1: Gate.io (1000 in 1 call)
+        Fallback 2: OKX Paginated
+        Fallback 3: Hyperliquid
+        """
+        tf = interval.lower()
+        req_limit = min(max(limit, 120), 1000)
+        min_acceptable = min(req_limit, 600) if req_limit >= 600 else min(req_limit, 100)
+        best_backup = []
+
+        # 1. Binance Data Vision (Global mirror, supports 1000 candles in 1 call)
         try:
             url = f"{BINANCE_DATA_URL}/klines"
-            params = {"symbol": f"{coin}USDT", "interval": interval, "limit": limit}
-            async with session.get(url, params=params, timeout=10) as resp:
+            params = {"symbol": f"{coin}USDT", "interval": tf, "limit": req_limit}
+            async with session.get(url, params=params, timeout=12) as resp:
                 if resp.status == 200:
                     raw = await resp.json()
                     if raw:
-                        return [
+                        candles = [
                             {
                                 "t": int(c[0]),
                                 "o": float(c[1]),
@@ -231,37 +263,82 @@ class MarketDataFeed:
                             }
                             for c in raw
                         ]
+                        if len(candles) >= min_acceptable:
+                            return candles
+                        if len(candles) > len(best_backup):
+                            best_backup = candles
+        except Exception as e:
+            print(f"[Binance Candles Fallback {coin} {tf}] {e}")
+
+        # 2. Gate.io (Supports up to 1000 candles in 1 call, zero geo-block)
+        try:
+            url = f"{GATE_API_URL}/spot/candlesticks"
+            params = {"currency_pair": f"{coin}_USDT", "interval": tf, "limit": req_limit}
+            async with session.get(url, params=params, timeout=12) as resp:
+                if resp.status == 200:
+                    raw = await resp.json()
+                    if raw:
+                        candles = [
+                            {
+                                "t": int(c[0]) * 1000,
+                                "o": float(c[5]),
+                                "h": float(c[3]),
+                                "l": float(c[4]),
+                                "c": float(c[2]),
+                                "v": float(c[6]),
+                            }
+                            for c in raw
+                        ]
+                        candles.sort(key=lambda x: x["t"])
+                        if len(candles) >= min_acceptable:
+                            return candles
+                        if len(candles) > len(best_backup):
+                            best_backup = candles
+        except Exception as e:
+            print(f"[Gate Candles Fallback {coin} {tf}] {e}")
+
+        # 3. OKX Paginated Fallback
+        okx_candles = await self._fetch_okx_candles_paginated(session, coin, tf, req_limit)
+        if len(okx_candles) >= min_acceptable:
+            return okx_candles
+        if len(okx_candles) > len(best_backup):
+            best_backup = okx_candles
+
+        # 4. Hyperliquid Fallback
+        try:
+            end_ms = int(time.time() * 1000)
+            start_ms = end_ms - (req_limit * INTERVAL_MS.get(tf, 3600000))
+            raw = await self._post_info(
+                session,
+                {
+                    "type": "candleSnapshot",
+                    "req": {
+                        "coin": coin,
+                        "interval": tf,
+                        "startTime": start_ms,
+                        "endTime": end_ms,
+                    },
+                },
+            )
+            hl_candles = [
+                {
+                    "t": int(c["t"]),
+                    "o": float(c["o"]),
+                    "h": float(c["h"]),
+                    "l": float(c["l"]),
+                    "c": float(c["c"]),
+                    "v": float(c["v"]),
+                }
+                for c in raw
+            ]
+            if len(hl_candles) > len(best_backup):
+                best_backup = hl_candles
         except Exception:
             pass
 
-        end_ms = int(time.time() * 1000)
-        start_ms = end_ms - (limit * INTERVAL_MS[interval])
-        raw = await self._post_info(
-            session,
-            {
-                "type": "candleSnapshot",
-                "req": {
-                    "coin": coin,
-                    "interval": interval,
-                    "startTime": start_ms,
-                    "endTime": end_ms,
-                },
-            },
-        )
-        return [
-            {
-                "t": int(c["t"]),
-                "o": float(c["o"]),
-                "h": float(c["h"]),
-                "l": float(c["l"]),
-                "c": float(c["c"]),
-                "v": float(c["v"]),
-            }
-            for c in raw
-        ]
+        return best_backup
 
     async def _fetch_top_trader_long_pct(self, session: aiohttp.ClientSession, coin: str):
-        """OKX Pro Traders Long/Short Account Ratio (fast, global)."""
         try:
             url = f"{OKX_API_URL}/rubik/stat/contracts/long-short-account-ratio"
             params = {"ccy": coin, "period": "5m"}
@@ -277,12 +354,6 @@ class MarketDataFeed:
         return None
 
     async def _fetch_recent_trades_tape(self, session: aiohttp.ClientSession, coin: str) -> list:
-        """
-        Live aggressive Buy/Sell tape.
-        Primary: OKX (500 trades) | Backup: Gate.io (500 trades).
-        Returns list of (usd_value, is_sell).
-        """
-        # 1. OKX Live Trades
         try:
             url = f"{OKX_API_URL}/market/trades"
             params = {"instId": f"{coin}-USDT", "limit": "500"}
@@ -298,7 +369,6 @@ class MarketDataFeed:
         except Exception as e:
             print(f"[OKX Trades Fallback {coin}] {e}")
 
-        # 2. Gate.io Live Trades Backup
         try:
             url = f"{GATE_API_URL}/spot/trades"
             params = {"currency_pair": f"{coin}_USDT", "limit": "500"}
@@ -316,7 +386,7 @@ class MarketDataFeed:
         return []
 
     async def _fetch_coin_whale_flow(self, session: aiohttp.ClientSession, coin: str) -> dict:
-        min_usd = WHALE_ORDER_MIN_USD.get(coin, 2000.0)
+        min_usd = WHALE_ORDER_MIN_USD.get(coin, 3000.0)
         tape, top_long_pct = await asyncio.gather(
             self._fetch_recent_trades_tape(session, coin),
             self._fetch_top_trader_long_pct(session, coin),
@@ -338,7 +408,6 @@ class MarketDataFeed:
                 else:
                     big_buy += usd
 
-        # Agar bade whale prints kam hain toh total aggressive orderflow dikhao (kabhi $0 nahi)
         if big_count >= 5:
             long_usd, short_usd, count = big_buy, big_sell, big_count
         else:
@@ -347,7 +416,6 @@ class MarketDataFeed:
         total = long_usd + short_usd
         flow_ratio = (long_usd / total) if total > 0 else 0.5
 
-        # Live Buy vs Sell orderflow ke hisab se exact honest bias (no artificial long skew)
         if total == 0:
             net_bias = "NEUTRAL"
         elif flow_ratio >= 0.55:

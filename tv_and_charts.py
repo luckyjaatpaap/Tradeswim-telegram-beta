@@ -4,12 +4,11 @@ import struct
 import wave
 import aiohttp
 from PIL import Image, ImageDraw, ImageFont
-from config import TV_SCAN_URL, EMA_FAST, EMA_SLOW
-from quant_engine import calc_ema, calc_rsi
+from config import TV_SCAN_URL
+from quant_engine import calc_ema, calc_rsi, get_coin_ema_pair
 
 
 def fmt_price(price) -> str:
-    """Har coin ke liye exact clean price (zero scientific notation)."""
     if price is None:
         return "$0.00"
     p = float(price)
@@ -23,7 +22,6 @@ def fmt_price(price) -> str:
 
 
 def fmt_pnl(val: float) -> str:
-    """Clean +$15.63 ya -$11.70 format (kabhi $-11.70 nahi aayega)."""
     v = float(val or 0.0)
     return f"+${v:,.2f}" if v >= 0 else f"-${abs(v):,.2f}"
 
@@ -43,16 +41,16 @@ def _get_font(size: int):
 
 
 async def fetch_tv_consensus(
-    session: aiohttp.ClientSession, coin: str, timeframe: str = "15m"
+    session: aiohttp.ClientSession, coin: str, timeframe: str = "1h"
 ) -> dict:
-    """TradingView ka exact timeframe Technical Rating laata hai."""
     tf_suffix = {
         "5m": "|5",
         "15m": "|15",
+        "30m": "|30",
         "1h": "|60",
         "4h": "|240",
         "1d": "",
-    }.get(timeframe, "|15")
+    }.get(timeframe.lower(), "|60")
 
     payload = {
         "symbols": {"tickers": [f"BINANCE:{coin}USDT"], "query": {"types": []}},
@@ -102,9 +100,9 @@ def render_trade_chart(
     tv_data: dict,
     signal: dict = None,
     quant: dict = None,
-    timeframe: str = "15m",
+    timeframe: str = "1h",
 ) -> bytes:
-    """HD TradingView Dark Chart + Volume + Fast/Slow EMA + Zero-Overlap Right Axis."""
+    """HD TradingView Dark Chart + Volume + Per-Coin Research-Proven Fast/Slow EMAs."""
     W, H = 1200, 720
     img = Image.new("RGB", (W, H), "#131722")
     draw = ImageDraw.Draw(img)
@@ -115,14 +113,21 @@ def render_trade_chart(
     f_axis = _get_font(17)
     f_tag = _get_font(16)
 
-    view = candles[-60:]
+    fast_p, slow_p = get_coin_ema_pair(coin, timeframe)
+    view = candles[-72:]
     closes_all = [c["c"] for c in candles]
-    ema_fast_all = calc_ema(closes_all, EMA_FAST)
-    ema_slow_all = calc_ema(closes_all, EMA_SLOW)
-    live_rsi = quant["rsi_15m"] if quant else calc_rsi(closes_all, 14)
+    ema_fast_all = calc_ema(closes_all, fast_p)
+    ema_slow_all = calc_ema(closes_all, slow_p)
+    live_rsi = quant["rsi_1h"] if (quant and timeframe.lower() == "1h") else calc_rsi(closes_all, 14)
 
     highs = [c["h"] for c in view]
     lows = [c["l"] for c in view]
+    for s_all in (ema_fast_all, ema_slow_all):
+        if len(s_all) >= len(view):
+            seg = s_all[-len(view):]
+            highs.append(max(seg))
+            lows.append(min(seg))
+
     if signal:
         for k in ("entry", "stop_loss", "tp1", "tp2", "tp3"):
             if signal.get(k):
@@ -131,11 +136,11 @@ def render_trade_chart(
 
     p_max = max(highs)
     p_min = min(lows)
-    pad = (p_max - p_min) * 0.10 or (p_max * 0.01)
+    pad = (p_max - p_min) * 0.09 or (p_max * 0.01)
     p_max += pad
     p_min -= pad
 
-    left, top, right, price_bottom = 28, 108, 1020, 560
+    left, top, right, price_bottom = 28, 108, 1010, 560
     vol_top, vol_bottom = 572, 665
     chart_w = right - left
     chart_h = price_bottom - top
@@ -178,15 +183,15 @@ def render_trade_chart(
 
     tv_rating = tv_data.get("rating", "NEUTRAL")
     tv_col = "#26a69a" if "BUY" in tv_rating else "#ef5350" if "SELL" in tv_rating else "#d1d4dc"
-    draw.text((208, 56), f"TradingView ({timeframe}): ", fill="#9598a1", font=f_sub)
-    draw.text((420, 56), tv_rating, fill=tv_col, font=f_sub)
-    draw.text((595, 56), f"|  RSI: {live_rsi}  |  ", fill="#9598a1", font=f_sub)
-    draw.text((755, 56), f"EMA{EMA_FAST}", fill="#f2c94c", font=f_sub)
-    draw.text((840, 56), f"EMA{EMA_SLOW}", fill="#2962ff", font=f_sub)
+    draw.text((208, 56), f"TV ({timeframe.upper()}): ", fill="#9598a1", font=f_sub)
+    draw.text((312, 56), tv_rating, fill=tv_col, font=f_sub)
+    draw.text((480, 56), f"|  RSI: {live_rsi}  |  ", fill="#9598a1", font=f_sub)
+    draw.text((645, 56), f"EMA{fast_p}", fill="#f2c94c", font=f_sub)
+    draw.text((745, 56), f"EMA{slow_p}", fill="#2962ff", font=f_sub)
 
     max_vol = max((c["v"] for c in view), default=1.0) or 1.0
     step_x = chart_w / len(view)
-    candle_w = max(6, int(step_x * 0.64))
+    candle_w = max(5, int(step_x * 0.64))
 
     for i, c in enumerate(view):
         cx = int(left + i * step_x + step_x / 2)
@@ -209,7 +214,6 @@ def render_trade_chart(
             fill=col,
         )
 
-    # Fast EMA (Yellow) & Slow EMA (Blue) right-aligned
     for series_all, col in ((ema_fast_all, "#f2c94c"), (ema_slow_all, "#2962ff")):
         if len(series_all) >= 2:
             n = min(len(series_all), len(view))
@@ -247,7 +251,7 @@ def render_trade_chart(
 
     draw.text(
         (28, 682),
-        "Tradeswim v2 (BTC & ETH)  •  $1,000 Paper Engine  •  Real-Time Market Feed",
+        f"Tradeswim v3 Research-Proven ({coin} {timeframe.upper()} EMA {fast_p}/{slow_p})  •  $1,000 Paper Engine",
         fill="#6b7280",
         font=f_tag,
     )
@@ -258,7 +262,6 @@ def render_trade_chart(
 
 
 def render_pnl_card(trade: dict, new_balance: float, reason: str, pnl_usd: float) -> bytes:
-    """Crisp Profit ya Loss Flex Card (clean +$ / -$ sign)."""
     W, H = 960, 520
     is_profit = pnl_usd >= 0
     bg = "#0d1b16" if is_profit else "#1f1014"
@@ -312,7 +315,7 @@ def render_pnl_card(trade: dict, new_balance: float, reason: str, pnl_usd: float
 
     draw.text(
         (45, 472),
-        "Tradeswim v2 (BTC & ETH)  •  30-Day Real-Market Paper Challenge",
+        "Tradeswim v3 (Research-Proven BTC & ETH)  •  30-Day Paper Challenge",
         fill="#607d8b",
         font=f_small,
     )
@@ -323,7 +326,6 @@ def render_pnl_card(trade: dict, new_balance: float, reason: str, pnl_usd: float
 
 
 def generate_tone_wav(kind: str) -> bytes:
-    """Profit, Loss aur Error ke liye 3 alag audio tunes."""
     sample_rate = 16000
     if kind == "profit":
         notes = [(523.25, 0.14), (659.25, 0.14), (783.99, 0.14), (1046.50, 0.30)]

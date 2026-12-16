@@ -12,6 +12,7 @@ from config import (
     DAILY_MAX_DRAWDOWN_PCT,
     MAX_CONSECUTIVE_LOSSES,
     COOLDOWN_HOURS,
+    MAKER_FEE_RATE,
     TAKER_FEE_RATE,
     SLIPPAGE_RATE,
     SUPABASE_URL,
@@ -32,6 +33,8 @@ class PaperTradingEngine:
             "freeze_until": 0,
             "total_fees_paid": 0.0,
             "open_trades": [],
+            "pending_orders": [],
+            "used_setup_keys": [],
             "closed_trades": [],
             "lessons": [],
         }
@@ -44,12 +47,18 @@ class PaperTradingEngine:
     def _sb_headers(self, extra: dict = None) -> dict:
         key = (SUPABASE_KEY or "").strip()
         headers = {"apikey": key}
-        # Legacy JWT keys ('eyJ...') need Bearer; new 'sb_publishable_' / 'sb_secret_' keys work with apikey only
         if key.startswith("eyJ"):
             headers["Authorization"] = f"Bearer {key}"
         if extra:
             headers.update(extra)
         return headers
+
+    def _ensure_schema(self):
+        self.state.setdefault("pending_orders", [])
+        self.state.setdefault("used_setup_keys", [])
+        self.state.setdefault("open_trades", [])
+        self.state.setdefault("closed_trades", [])
+        self.state.setdefault("lessons", [])
 
     async def load(self, session: aiohttp.ClientSession):
         base_url = self._sb_base_url()
@@ -69,12 +78,12 @@ class PaperTradingEngine:
                         rows = await resp.json()
                         if rows and rows[0].get("payload"):
                             self.state.update(rows[0]["payload"])
+                            self._ensure_schema()
                             self.cloud_connected = True
                             self.cloud_status = "Connected (Loaded from Supabase)"
                             print(f"[Supabase] {self.cloud_status}", flush=True)
                             return
                         else:
-                            # Table empty hai -> row 1 write karke read+write dono verify karo
                             await self.save(session)
                             if self.cloud_connected:
                                 self.cloud_status = "Connected (Initialized Row 1)"
@@ -92,10 +101,12 @@ class PaperTradingEngine:
             try:
                 with open(LOCAL_STATE_FILE, "r") as f:
                     self.state.update(json.load(f))
+                self._ensure_schema()
             except Exception:
                 pass
 
     async def save(self, session: aiohttp.ClientSession):
+        self._ensure_schema()
         try:
             with open(LOCAL_STATE_FILE, "w") as f:
                 json.dump(self.state, f, indent=2)
@@ -140,6 +151,15 @@ class PaperTradingEngine:
             self.state["daily_start_balance"] = self.state["balance"]
             self.state["consecutive_losses"] = 0
 
+    def has_seen_setup(self, setup_key: str) -> bool:
+        return setup_key in self.state.get("used_setup_keys", [])
+
+    def mark_setup_seen(self, setup_key: str):
+        keys = self.state.setdefault("used_setup_keys", [])
+        if setup_key not in keys:
+            keys.append(setup_key)
+        self.state["used_setup_keys"] = keys[-60:]
+
     def can_open_trade(self, coin: str, side: str = None) -> tuple:
         self._roll_day_if_needed()
         now = time.time()
@@ -147,14 +167,15 @@ class PaperTradingEngine:
             mins = int((self.state["freeze_until"] - now) / 60)
             return False, f"Kill-switch active ({mins} min baaki)"
 
-        if len(self.state["open_trades"]) >= MAX_OPEN_TRADES:
-            return False, f"Already {MAX_OPEN_TRADES} trades open hain"
+        active_all = self.state["open_trades"] + self.state.get("pending_orders", [])
+        if len(active_all) >= MAX_OPEN_TRADES:
+            return False, f"Already {MAX_OPEN_TRADES} active/pending positions hain"
 
-        for t in self.state["open_trades"]:
-            if t["coin"] == coin:
-                return False, f"{coin} mein trade already chal raha hai"
-            if side and t["side"] == side:
-                return False, f"Correlation Lock: {t['coin']} mein {side} already active hai"
+        for item in active_all:
+            if item["coin"] == coin:
+                return False, f"{coin} mein trade ya limit order already active hai"
+            if side and item["side"] == side:
+                return False, f"Correlation Lock: {item['coin']} mein {side} already active/armed hai"
 
         daily_dd = (self.state["daily_start_balance"] - self.state["balance"]) / max(
             self.state["daily_start_balance"], 1.0
@@ -165,37 +186,83 @@ class PaperTradingEngine:
 
         return True, "OK"
 
-    def open_trade(self, signal: dict, live_price: float) -> dict:
-        side = signal["decision"]
-        score = int(signal["score"])
-        risk_pct = HIGH_CONV_RISK_PCT if score >= 85 else BASE_RISK_PCT
+    def arm_limit_order(self, setup: dict, ai_review: dict) -> dict:
+        """Arms a Zero-Slippage Maker Limit Order from the SMC Engine (saved in Supabase)."""
+        now = time.time()
+        score = int(ai_review.get("score", 80))
+        is_a_plus = bool(setup.get("is_a_plus")) or (score >= 85)
+        risk_pct = HIGH_CONV_RISK_PCT if is_a_plus else BASE_RISK_PCT
+
+        order = {
+            "id": int(now),
+            "setup_key": setup["setup_key"],
+            "coin": setup["coin"],
+            "side": setup["side"],
+            "score": score,
+            "is_a_plus": is_a_plus,
+            "risk_pct": risk_pct,
+            "entry_mode": setup["entry_mode"],
+            "exit_mode": setup["exit_mode"],
+            "trail_atr_mult": float(setup.get("trail_atr_mult", 2.5)),
+            "poi_score": int(setup.get("poi_score", 2)),
+            "sl_hunt": bool(setup.get("sl_hunt", False)),
+            "ob_tf": setup["ob"]["tf"],
+            "ob_low": float(setup["ob"]["low"]),
+            "ob_high": float(setup["ob"]["high"]),
+            "choch_level": float(setup.get("choch_level", 0.0)),
+            "limit_price": round(float(setup["limit_price"]), 6),
+            "stop_loss": round(float(setup["stop_loss"]), 6),
+            "tp_2r": round(float(setup["tp_2r"]), 6),
+            "cancel_price": round(float(setup["cancel_price"]), 6),
+            "trigger_label": setup["trigger_label"],
+            "summary": ai_review.get("simple_summary", setup["trigger_label"]),
+            "armed_at": datetime.now(timezone.utc).strftime("%d %b %H:%M UTC"),
+            "expires_at": now + float(setup.get("expiry_hours", 4.0)) * 3600.0,
+        }
+        self.state.setdefault("pending_orders", []).append(order)
+        self.mark_setup_seen(setup["setup_key"])
+        return order
+
+    def _fill_limit_order(self, order: dict, fill_price: float, is_maker: bool = True) -> dict:
+        side = order["side"]
+        risk_pct = float(order.get("risk_pct", BASE_RISK_PCT))
         risk_usd = self.state["balance"] * risk_pct
 
-        fill_price = live_price * (1 + SLIPPAGE_RATE) if side == "LONG" else live_price * (1 - SLIPPAGE_RATE)
-        sl = float(signal["stop_loss"])
-        sl_dist = abs(fill_price - sl) / fill_price
-        if sl_dist < 0.008:
-            sl_dist = 0.008
+        sl = float(order["stop_loss"])
+        sl_dist = abs(fill_price - sl) / max(fill_price, 1e-9)
+        if sl_dist < 0.005:
+            sl_dist = 0.005
 
         notional = min(risk_usd / sl_dist, self.state["balance"] * MAX_LEVERAGE)
         leverage = round(max(1.0, min(MAX_LEVERAGE, notional / max(self.state["balance"] * 0.4, 1.0))), 1)
         margin = round(notional / leverage, 2)
-        entry_fee = round(notional * TAKER_FEE_RATE, 2)
+        fee_rate = MAKER_FEE_RATE if is_maker else TAKER_FEE_RATE
+        entry_fee = round(notional * fee_rate, 2)
 
         self.state["balance"] = round(self.state["balance"] - entry_fee, 2)
         self.state["total_fees_paid"] = round(self.state["total_fees_paid"] + entry_fee, 2)
 
+        r_dist = abs(fill_price - sl)
+        tp_2r = round(fill_price + 2.0 * r_dist, 6) if side == "LONG" else round(fill_price - 2.0 * r_dist, 6)
+
         trade = {
             "id": int(time.time()),
-            "coin": signal["coin"],
+            "coin": order["coin"],
             "side": side,
-            "score": score,
+            "score": order["score"],
+            "is_a_plus": order.get("is_a_plus", False),
+            "entry_mode": order.get("entry_mode", "CHOCH_LIMIT"),
+            "exit_mode": order.get("exit_mode", "RUNNER_BE"),
+            "trail_atr_mult": float(order.get("trail_atr_mult", 2.5)),
+            "poi_score": int(order.get("poi_score", 2)),
+            "sl_hunt": bool(order.get("sl_hunt", False)),
+            "ob_tf": order.get("ob_tf", "1H"),
             "entry": round(fill_price, 6),
             "stop_loss": round(sl, 6),
             "initial_sl": round(sl, 6),
-            "tp1": round(float(signal["tp1"]), 6),
-            "tp2": round(float(signal["tp2"]), 6),
-            "tp3": round(float(signal["tp3"]), 6),
+            "tp1": tp_2r,                # Exact 2.0R Runner Milestone (No fixed 3R cap!)
+            "tp2": 0.0,
+            "tp3": 0.0,
             "notional": round(notional, 2),
             "remaining_pct": 1.0,
             "margin": margin,
@@ -204,24 +271,83 @@ class PaperTradingEngine:
             "fees_paid": entry_fee,
             "realized_pnl": -entry_fee,
             "tp1_hit": False,
-            "tp2_hit": False,
+            "trail_armed": False,
+            "trigger_label": order.get("trigger_label", "SMC Limit"),
             "opened_at": datetime.now(timezone.utc).strftime("%d %b %H:%M UTC"),
-            "summary": signal.get("simple_summary", ""),
+            "summary": order.get("summary", ""),
         }
         self.state["open_trades"].append(trade)
         return trade
 
-    def _book_portion(self, trade: dict, portion: float, raw_price: float) -> float:
-        side = trade["side"]
-        exit_px = raw_price * (1 - SLIPPAGE_RATE) if side == "LONG" else raw_price * (1 + SLIPPAGE_RATE)
-        close_notional = trade["notional"] * portion
+    def check_pending_orders(self, prices: dict, ema_1h_trends: dict, ema_4h_trends: dict) -> list:
+        """Monitors armed SMC Limit Orders every 30s for Maker Fills, Expiry, Runaway, or EMA Flip."""
+        events = []
+        still_pending = []
+        now = time.time()
 
+        for o in self.state.get("pending_orders", []):
+            coin = o["coin"]
+            px = prices.get(coin)
+            if not px:
+                still_pending.append(o)
+                continue
+
+            is_long = o["side"] == "LONG"
+            e1 = ema_1h_trends.get(coin)
+            e4 = ema_4h_trends.get(coin)
+
+            # 1. Expiry Check
+            if now >= float(o.get("expires_at", 0)):
+                events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Limit Order Time Expired"})
+                continue
+
+            # 2. Dual EMA Trend Flip Cancellation
+            if (is_long and (e1 == "BEAR" or e4 == "BEAR")) or ((not is_long) and (e1 == "BULL" or e4 == "BULL")):
+                events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Proven EMA Trend Flipped"})
+                continue
+
+            # 3. Structural SL Broken Before Fill -> Setup Invalidated
+            if (is_long and px <= o["stop_loss"]) or ((not is_long) and px >= o["stop_loss"]):
+                events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "OB Invalidated (Price broke SL zone)"})
+                continue
+
+            # 4. Ran Away Without Retest (> 2.5R / 3R)
+            cancel_px = float(o.get("cancel_price", 0))
+            if cancel_px > 0 and ((is_long and px >= cancel_px) or ((not is_long) and px <= cancel_px)):
+                events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Price Ran Away Without Retest"})
+                continue
+
+            # 5. Maker Limit Fill Check!
+            touched = (is_long and px <= o["limit_price"]) or ((not is_long) and px >= o["limit_price"])
+            if touched:
+                # Realistic fill at limit_price (Maker 0.02%, 0% slippage)
+                trade = self._fill_limit_order(o, float(o["limit_price"]), is_maker=True)
+                events.append({"type": "LIMIT_FILLED", "order": o, "trade": trade})
+                continue
+
+            still_pending.append(o)
+
+        self.state["pending_orders"] = still_pending
+        return events
+
+    def _book_portion(
+        self, trade: dict, portion: float, raw_price: float, is_maker: bool = False
+    ) -> float:
+        side = trade["side"]
+        if is_maker:
+            exit_px = raw_price
+            fee_rate = MAKER_FEE_RATE
+        else:
+            exit_px = raw_price * (1 - SLIPPAGE_RATE) if side == "LONG" else raw_price * (1 + SLIPPAGE_RATE)
+            fee_rate = TAKER_FEE_RATE
+
+        close_notional = trade["notional"] * portion
         if side == "LONG":
             gross_pnl = close_notional * ((exit_px - trade["entry"]) / trade["entry"])
         else:
             gross_pnl = close_notional * ((trade["entry"] - exit_px) / trade["entry"])
 
-        exit_fee = close_notional * TAKER_FEE_RATE
+        exit_fee = close_notional * fee_rate
         net_pnl = round(gross_pnl - exit_fee, 2)
 
         trade["fees_paid"] = round(trade["fees_paid"] + exit_fee, 2)
@@ -236,7 +362,7 @@ class PaperTradingEngine:
         return net_pnl
 
     def compute_live_positions(self, prices: dict) -> dict:
-        """Har active trade ka real-time floating PnL, ROI, SL/TP distance aur status calculate karta hai."""
+        """Real-time floating PnL, ROI, Runner status + Armed SMC Limit Orders."""
         detailed = []
         total_floating = 0.0
         total_net_open = 0.0
@@ -265,23 +391,29 @@ class PaperTradingEngine:
             net_trade_pnl = round(booked_pnl + floating_pnl, 2)
             roi_pct = round((net_trade_pnl / margin) * 100.0, 1)
 
-            if not t.get("tp1_hit"):
-                next_tp_lbl = "TP1"
-                next_tp_px = float(t["tp1"])
-                stage_txt = "TP1 ki taraf chal raha hai"
-            elif not t.get("tp2_hit"):
-                next_tp_lbl = "TP2"
-                next_tp_px = float(t["tp2"])
-                stage_txt = "TP1 Done (SL Entry par Safe)"
-            else:
-                next_tp_lbl = "TP3"
-                next_tp_px = float(t["tp3"])
-                stage_txt = "TP2 Done (Trailing Runner Active)"
+            exit_mode = t.get("exit_mode", "RUNNER_BE")
+            tp_2r = float(t.get("tp1", 0.0))
 
-            if is_long:
-                dist_tp_pct = ((next_tp_px - live_px) / max(live_px, 1e-9)) * 100.0
+            if not t.get("tp1_hit"):
+                next_tp_lbl = "2R Runner Gate"
+                next_tp_px = tp_2r
+                if exit_mode == "NO_BE_WIDE_TRAIL":
+                    stage_txt = "2R tak wait (No Early BE — Wide ETH Trail)"
+                else:
+                    stage_txt = "2R target ki taraf (30% Book + BE + Trail)"
             else:
-                dist_tp_pct = ((live_px - next_tp_px) / max(live_px, 1e-9)) * 100.0
+                next_tp_lbl = "NO-CAP RUNNER"
+                next_tp_px = 0.0
+                tr_m = t.get("trail_atr_mult", 2.5)
+                stage_txt = f"Runner Active ({tr_m}x ATR Trail + 1H EMA Flip)"
+
+            if next_tp_px > 0:
+                if is_long:
+                    dist_tp_pct = ((next_tp_px - live_px) / max(live_px, 1e-9)) * 100.0
+                else:
+                    dist_tp_pct = ((live_px - next_tp_px) / max(live_px, 1e-9)) * 100.0
+            else:
+                dist_tp_pct = 0.0
 
             total_floating += floating_pnl
             total_net_open += net_trade_pnl
@@ -303,6 +435,23 @@ class PaperTradingEngine:
                 }
             )
 
+        # Pending SMC Limit Orders summary
+        pending_view = []
+        now = time.time()
+        for o in self.state.get("pending_orders", []):
+            coin = o["coin"]
+            live_px = float(prices.get(coin) or o["limit_price"])
+            dist_pct = abs(live_px - float(o["limit_price"])) / max(live_px, 1e-9) * 100.0
+            mins_left = max(0, int((float(o.get("expires_at", now)) - now) / 60))
+            pending_view.append(
+                {
+                    "order": o,
+                    "live_price": live_px,
+                    "dist_pct": round(dist_pct, 2),
+                    "mins_left": mins_left,
+                }
+            )
+
         total_floating = round(total_floating, 2)
         total_net_open = round(total_net_open, 2)
         live_equity = round(self.state["balance"] + total_floating, 2)
@@ -310,6 +459,7 @@ class PaperTradingEngine:
 
         return {
             "items": detailed,
+            "pending": pending_view,
             "total_floating_pnl": total_floating,
             "total_net_open_pnl": total_net_open,
             "live_equity": live_equity,
@@ -318,6 +468,12 @@ class PaperTradingEngine:
         }
 
     def update_positions(self, prices: dict, atrs: dict, ema_trends: dict = None) -> list:
+        """
+        Tradeswim v4 No-3R-Cap Proven Runner Exit Engine:
+        - BTC (RUNNER_BE): At 2.0R -> 30% Maker book + Breakeven SL + 2.5x ATR(1H) Trail
+        - ETH (NO_BE_WIDE_TRAIL): No early BE! At 2.0R -> Arm 3.0x ATR(1H) Wide Trail on 100%
+        - Both: Reverse Proven 1H EMA Flip Auto-Exit
+        """
         events = []
         still_open = []
         ema_trends = ema_trends or {}
@@ -330,55 +486,73 @@ class PaperTradingEngine:
                 continue
 
             is_long = t["side"] == "LONG"
-            atr = atrs.get(coin, px * 0.01)
+            atr = float(atrs.get(coin) or (px * 0.01))
+            exit_mode = t.get("exit_mode", "RUNNER_BE")
+            trail_mult = float(t.get("trail_atr_mult", 3.0 if exit_mode == "NO_BE_WIDE_TRAIL" else 2.5))
             closed = False
 
+            # 1. Check Stop-Loss / Trailing SL
             sl_hit = (px <= t["stop_loss"]) if is_long else (px >= t["stop_loss"])
             if sl_hit:
-                pnl = self._book_portion(t, t["remaining_pct"], t["stop_loss"])
+                pnl = self._book_portion(t, t["remaining_pct"], t["stop_loss"], is_maker=False)
                 closed = True
-                reason = "Trailing/Breakeven SL Hit" if t["tp1_hit"] else "Stop-Loss Hit"
+                reason = "Trailing/Breakeven SL Hit" if (t.get("trail_armed") or t.get("tp1_hit")) else "Structural Stop-Loss Hit"
                 events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
 
+            # 2. Check Reverse Proven 1H EMA Trend Flip Exit
             elif (
                 (is_long and ema_trends.get(coin) == "BEAR")
                 or ((not is_long) and ema_trends.get(coin) == "BULL")
             ):
-                pnl = self._book_portion(t, t["remaining_pct"], px)
+                pnl = self._book_portion(t, t["remaining_pct"], px, is_maker=False)
                 closed = True
                 reason = "Proven 1H EMA Trend Reversal Exit"
                 events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
 
             else:
-                tp1_hit = (px >= t["tp1"]) if is_long else (px <= t["tp1"])
-                if not t["tp1_hit"] and tp1_hit:
-                    pnl = self._book_portion(t, 0.30, t["tp1"])
+                # 3. 2.0R Runner Milestone Check
+                tp_2r = float(t.get("tp1", 0.0))
+                hit_2r = tp_2r > 0 and ((px >= tp_2r) if is_long else (px <= tp_2r))
+
+                if not t.get("tp1_hit") and hit_2r:
                     t["tp1_hit"] = True
-                    be_buffer = t["entry"] * 0.0015
-                    t["stop_loss"] = round(t["entry"] + be_buffer if is_long else t["entry"] - be_buffer, 6)
-                    events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP1 Hit (30% Booked, SL Safe at Entry)"})
+                    t["trail_armed"] = True
+                    if exit_mode == "NO_BE_WIDE_TRAIL":
+                        # ETH V2-8: No early partial, no tight breakeven -> arm wide 3.0x ATR trail
+                        events.append(
+                            {
+                                "type": "MILESTONE",
+                                "trade": t,
+                                "pnl": 0.0,
+                                "reason": f"2.0R Reached — Wide {trail_mult}x ATR(1H) Trail Armed (100% Runner)",
+                            }
+                        )
+                    else:
+                        # BTC V2-3/V2-4: Book 30% at Maker fee + Move SL to Breakeven + Arm 2.5x ATR trail
+                        pnl = self._book_portion(t, 0.30, tp_2r, is_maker=True)
+                        be_buf = t["entry"] * 0.0015
+                        be_sl = round(t["entry"] + be_buf if is_long else t["entry"] - be_buf, 6)
+                        if (is_long and be_sl > t["stop_loss"]) or ((not is_long) and be_sl < t["stop_loss"]):
+                            t["stop_loss"] = be_sl
+                        events.append(
+                            {
+                                "type": "PARTIAL",
+                                "trade": t,
+                                "pnl": pnl,
+                                "reason": f"2.0R Hit (30% Booked, SL Breakeven, {trail_mult}x ATR Runner)",
+                            }
+                        )
 
-                tp2_hit = (px >= t["tp2"]) if is_long else (px <= t["tp2"])
-                if t["tp1_hit"] and not t["tp2_hit"] and tp2_hit:
-                    pnl = self._book_portion(t, 0.35, t["tp2"])
-                    t["tp2_hit"] = True
-                    events.append({"type": "PARTIAL", "trade": t, "pnl": pnl, "reason": "TP2 Hit (65% Booked, Wide Trailing Runner)"})
-
-                if t["tp1_hit"]:
+                # 4. Wide ATR(1H) Trailing Runner (No 3R Cap!)
+                if t.get("trail_armed") or t.get("tp1_hit"):
                     if is_long:
-                        trail = round(px - 2.5 * atr, 6)
+                        trail = round(px - trail_mult * atr, 6)
                         if trail > t["stop_loss"]:
                             t["stop_loss"] = trail
                     else:
-                        trail = round(px + 2.5 * atr, 6)
+                        trail = round(px + trail_mult * atr, 6)
                         if trail < t["stop_loss"]:
                             t["stop_loss"] = trail
-
-                tp3_hit = (px >= t["tp3"]) if is_long else (px <= t["tp3"])
-                if tp3_hit and t["remaining_pct"] > 0:
-                    pnl = self._book_portion(t, t["remaining_pct"], t["tp3"])
-                    closed = True
-                    events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": "Full TP3 Runner Target Hit"})
 
             if closed:
                 t["closed_at"] = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")
@@ -410,6 +584,7 @@ class PaperTradingEngine:
             "total_pnl_pct": round((total_pnl / STARTING_CAPITAL) * 100, 2),
             "total_trades": len(closed),
             "open_count": len(self.state["open_trades"]),
+            "pending_count": len(self.state.get("pending_orders", [])),
             "win_rate": win_rate,
             "max_dd_pct": dd_pct,
             "fees_paid": self.state["total_fees_paid"],

@@ -51,19 +51,16 @@ def safe_err_text(err) -> str:
 
 
 def validate_ai_plan(plan: dict, quant: dict) -> tuple:
-    """Hard code-level guard taaki AI kabhi proven trend ke against ya galat SL na bheje."""
     dec = plan.get("decision")
     score = int(plan.get("score", 0) or 0)
     if dec not in ("LONG", "SHORT") or score < 75:
         return False, "Score < 75 ya SKIP"
 
-    # Must match proven 1h EMA trend
     if dec == "LONG" and quant["ema_1h_trend"] != "BULL":
         return False, "Blocked: 1H Proven EMA Trend BEAR hai"
     if dec == "SHORT" and quant["ema_1h_trend"] != "BEAR":
         return False, "Blocked: 1H Proven EMA Trend BULL hai"
 
-    # Must respect BTC Macro Guard on ETH
     if quant["coin"] == "ETH":
         if dec == "LONG" and quant["btc_guard"] == "BLOCK_ETH_LONGS_BTC_BEARISH":
             return False, "Blocked: BTC Macro Guard BEARISH"
@@ -120,7 +117,7 @@ async def tg_send_text(
             if not first_res:
                 first_res = res
         except Exception as e:
-            print(f"[tg_send_text warning {cid}] {e}")
+            print(f"[tg_send_text warning {cid}] {e}", flush=True)
     return first_res
 
 
@@ -194,7 +191,7 @@ async def tg_send_photo(
             form.add_field("photo", img_bytes, filename="chart.png", content_type="image/png")
             await session.post(url, data=form, timeout=25)
         except Exception as e:
-            print(f"[tg_send_photo warning {cid}] {e}")
+            print(f"[tg_send_photo warning {cid}] {e}", flush=True)
 
 
 async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, chat_id=None):
@@ -211,12 +208,13 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
             form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
             await session.post(url, data=form, timeout=20)
         except Exception as e:
-            print(f"[tg_send_tune warning {cid}] {e}")
+            print(f"[tg_send_tune warning {cid}] {e}", flush=True)
 
 
 async def register_bot_commands(session: aiohttp.ClientSession):
     commands = [
         {"command": "menu", "description": "🏠 Tradeswim v3 Command Center"},
+        {"command": "live", "description": "⚡ Active Trades Live P&L Report"},
         {"command": "scan", "description": "📊 BTC & ETH Proven 1H/4H Radar"},
         {"command": "wallet", "description": "💼 $1,000 Paper Wallet Scorecard"},
         {"command": "whales", "description": "🐋 BTC & ETH Live Whale Flow"},
@@ -243,12 +241,96 @@ async def notify_error(session: aiohttp.ClientSession, where: str, err: Exceptio
         f"<b>Asli Reason:</b> {reason}\n\n"
         f"💡 <b>Kya karna hai:</b> {hint}"
     )
-    print(f"[ERROR in {where}] {traceback.format_exc()}")
+    print(f"[ERROR in {where}] {traceback.format_exc()}", flush=True)
     try:
         await tg_send_tune(session, "error", "Error Alert Tune", ERROR_CHAT_IDS)
         await tg_send_text(session, msg, ERROR_CHAT_IDS)
     except Exception:
         pass
+
+
+# ================= LIVE ACTIVE TRADES HELPER =================
+
+async def fetch_live_prices_safe(session: aiohttp.ClientSession) -> dict:
+    try:
+        snapshot = await feed.fetch_market_snapshot(session)
+        return {c: float(d["price"]) for c, d in snapshot.items()}
+    except Exception:
+        return {
+            c: float(d["quant"]["price"])
+            for c, d in last_scan_cache.items()
+            if d.get("quant")
+        }
+
+
+def build_live_trades_view(live_data: dict) -> tuple:
+    items = live_data["items"]
+    if not items:
+        text = (
+            "⚡ <b>LIVE ACTIVE TRADES (REAL-TIME P&amp;L)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Abhi koi bhi trade active nahi hai.\n\n"
+            "Bot har 5 minute mein proven <b>1H/4H EMA</b> setup scan kar raha hai — "
+            "jaise hi solid signal milega, trade khud lag jayega."
+        )
+    else:
+        blocks = ["⚡ <b>LIVE ACTIVE TRADES (REAL-TIME P&amp;L)</b>"]
+        for it in items:
+            t = it["trade"]
+            pnl_icon = "🟢" if it["net_trade_pnl"] >= 0 else "🔴"
+            coin_icon = "🟠" if t["coin"] == "BTC" else "🔷"
+            roi_sign = "+" if it["roi_pct"] >= 0 else ""
+            move_sign = "+" if it["move_pct"] >= 0 else ""
+            move_word = "favor mein" if it["move_pct"] >= 0 else "against"
+
+            tp1_mark = "✅ Booked" if t.get("tp1_hit") else "⏳"
+            tp2_mark = "✅ Booked" if t.get("tp2_hit") else "⏳"
+            rem_pct_int = int(round(float(t.get("remaining_pct", 1.0)) * 100))
+
+            sl_note = f"{it['dist_sl_pct']:.2f}% door" if it["dist_sl_pct"] >= 0 else "SL zone par!"
+            tp_note = f"{it['dist_tp_pct']:.2f}% baaki" if it["dist_tp_pct"] >= 0 else "Target ke paar!"
+
+            block = (
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"{coin_icon} <b>{t['coin']}/USDT — {t['side']} ({t['leverage']}x)</b>  [Score: {t['score']}]\n"
+                f"{pnl_icon} <b>Live Net P&amp;L: {fmt_pnl(it['net_trade_pnl'])} ({roi_sign}{it['roi_pct']}% ROI)</b>\n\n"
+                f"📍 <b>Entry Price:</b> <code>{fmt_price(t['entry'])}</code>\n"
+                f"💵 <b>Live Price:</b>  <code>{fmt_price(it['live_price'])}</code> ({move_sign}{it['move_pct']}% {move_word})\n"
+                f"🛡 <b>Stop-Loss:</b>   <code>{fmt_price(t['stop_loss'])}</code> ({sl_note})\n"
+                f"🎯 <b>Next Target ({it['next_tp_lbl']}):</b> <code>{fmt_price(it['next_tp_px'])}</code> ({tp_note})\n\n"
+                f"📊 <b>Targets Status:</b>\n"
+                f"  • TP1 (30%): {fmt_price(t['tp1'])} {tp1_mark}\n"
+                f"  • TP2 (35%): {fmt_price(t['tp2'])} {tp2_mark}\n"
+                f"  • TP3 (35%): {fmt_price(t['tp3'])} ⏳\n\n"
+                f"💼 <b>Full Trade Detail:</b>\n"
+                f"  • Margin: <b>${t['margin']:.2f}</b> | Max Risk: <b>${t['risk_usd']:.2f}</b>\n"
+                f"  • Position Bachi Hai: <b>{rem_pct_int}%</b>\n"
+                f"  • Floating P&amp;L: <b>{fmt_pnl(it['floating_pnl'])}</b> | Booked+Fees: <b>{fmt_pnl(it['booked_pnl'])}</b>\n"
+                f"  • Status: <i>{it['stage_txt']}</i>\n"
+                f"  • Opened: {t.get('opened_at', '-')}"
+            )
+            blocks.append(block)
+
+        tot_icon = "🟢" if live_data["total_floating_pnl"] >= 0 else "🔴"
+        eq_sign = "+" if live_data["live_total_pnl_pct"] >= 0 else ""
+        blocks.append(
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"{tot_icon} <b>Total Live Floating P&amp;L:</b> <code>{fmt_pnl(live_data['total_floating_pnl'])}</code>\n"
+            f"🏦 <b>Live Total Equity:</b> <code>${live_data['live_equity']:,.2f}</code> ({eq_sign}{live_data['live_total_pnl_pct']}%)\n"
+            f"🕒 Updated: {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
+        )
+        text = "\n".join(blocks)
+
+    kb = {
+        "inline_keyboard": [
+            [
+                {"text": "🔄 Refresh Live P&L", "callback_data": "wallet:open"},
+                {"text": "💼 Wallet Scorecard", "callback_data": "menu:wallet"},
+            ],
+            [{"text": "🏠 Main Menu", "callback_data": "menu:home"}],
+        ]
+    }
+    return text, kb
 
 
 # ================= INTERACTIVE MENU & KEYBOARD BUILDERS =================
@@ -262,6 +344,7 @@ def main_menu_view() -> tuple:
 
     btc_1h = COIN_EMA_CONFIG["BTC"]["1h"]
     eth_1h = COIN_EMA_CONFIG["ETH"]["1h"]
+    open_badge = f" ({s['open_count']})" if s["open_count"] > 0 else ""
 
     text = (
         f"🤖 <b>TRADESWIM v3 — RESEARCH-PROVEN SNIPER</b>\n"
@@ -277,6 +360,9 @@ def main_menu_view() -> tuple:
     )
     kb = {
         "inline_keyboard": [
+            [
+                {"text": f"⚡ Live Trades P&L{open_badge}", "callback_data": "wallet:open"},
+            ],
             [
                 {"text": "📊 Live 1H/4H Radar", "callback_data": "menu:radar"},
                 {"text": "📈 Charts & AI Sniper", "callback_data": "menu:coins"},
@@ -296,7 +382,7 @@ def main_menu_view() -> tuple:
 
 def coins_menu_view() -> tuple:
     text = (
-        "📈 <b>PROVEN CHARTS & AI SNIPER (v3)</b>\n\n"
+        "📈 <b>PROVEN CHARTS &amp; AI SNIPER (v3)</b>\n\n"
         "Kis coin ka 1H/4H research-proven chart aur AI Council verdict dekhna hai?\n"
         "👇 Coin choose karo:"
     )
@@ -353,14 +439,24 @@ def single_coin_menu_view(coin: str) -> tuple:
     return text, kb
 
 
-def wallet_menu_view() -> tuple:
+def wallet_menu_view(live_data: dict = None) -> tuple:
     s = paper.get_stats()
     pct_sign = "+" if s["total_pnl_pct"] >= 0 else ""
+
+    live_block = ""
+    if live_data and s["open_count"] > 0:
+        eq_sign = "+" if live_data["live_total_pnl_pct"] >= 0 else ""
+        live_block = (
+            f"⚡ <b>Live Floating P&amp;L:</b> {fmt_pnl(live_data['total_floating_pnl'])}\n"
+            f"🏦 <b>Live Total Equity:</b> <code>${live_data['live_equity']:,.2f}</code> ({eq_sign}{live_data['live_total_pnl_pct']}%)\n"
+        )
+
     text = (
         f"💼 <b>$1,000 PAPER WALLET SCORECARD</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"💵 <b>Current Balance:</b> <code>${s['balance']:,.2f}</code>\n"
-        f"📈 <b>Net Profit/Loss:</b> {fmt_pnl(s['total_pnl'])} ({pct_sign}{s['total_pnl_pct']}%)\n"
+        f"💵 <b>Realized Balance:</b> <code>${s['balance']:,.2f}</code>\n"
+        f"{live_block}"
+        f"📈 <b>Booked Profit/Loss:</b> {fmt_pnl(s['total_pnl'])} ({pct_sign}{s['total_pnl_pct']}%)\n"
         f"🏆 <b>Win Rate:</b> {s['win_rate']}% ({s['total_trades']} closed)\n"
         f"📉 <b>Max Drawdown:</b> {s['max_dd_pct']}%\n"
         f"🧾 <b>Real Fees Paid:</b> ${s['fees_paid']:.2f}\n"
@@ -369,7 +465,7 @@ def wallet_menu_view() -> tuple:
     kb = {
         "inline_keyboard": [
             [
-                {"text": "⚡ Active Trades", "callback_data": "wallet:open"},
+                {"text": "⚡ Active Trades (Live P&L)", "callback_data": "wallet:open"},
                 {"text": "📜 Closed History", "callback_data": "wallet:history"},
             ],
             [
@@ -386,11 +482,14 @@ def wallet_menu_view() -> tuple:
 
 def controls_menu_view() -> tuple:
     toggle_lbl = "⏸ Pause Auto-Scanner" if auto_scan_enabled else "▶️ Resume Auto-Scanner"
+    cloud_icon = "☁️ Connected" if paper.cloud_connected else "❌ Not Connected"
+    status_safe = html.escape(str(paper.cloud_status))
     text = (
         f"⚙️ <b>TRADESWIM v3 CONTROLS</b>\n\n"
         f"👥 <b>Authorized Users:</b> {len(ALLOWED_CHAT_IDS)}\n"
-        f"☁️ <b>Supabase Sync:</b> {'Connected' if paper.cloud_connected else 'Not Connected (Env check karo)'}\n"
-        f"Yahan se tunes test karo, scanner pause karo, ya wallet reset karo:"
+        f"☁️ <b>Supabase Sync:</b> {cloud_icon}\n"
+        f"🧾 <b>Cloud Detail:</b> <code>{status_safe}</code>\n\n"
+        f"Yahan se tunes test karo, cloud sync check karo, ya wallet reset karo:"
     )
     kb = {
         "inline_keyboard": [
@@ -400,6 +499,7 @@ def controls_menu_view() -> tuple:
                 {"text": "🚨 Error Tune", "callback_data": "test:error"},
             ],
             [
+                {"text": "☁️ Re-Test Supabase Sync", "callback_data": "ctrl:test_cloud"},
                 {"text": "🖼 Sample Profit Card", "callback_data": "test:card"},
             ],
             [
@@ -501,7 +601,6 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
             if not allowed:
                 continue
 
-            # Smart 45-minute cooldown per coin unless a brand new confirmed 1h crossover arrived
             now_ts = time.time()
             is_new_cross = q["cross_ts"] > 0 and q["cross_ts"] != last_cross_alerted.get(coin)
             if (not is_new_cross) and (now_ts - last_ai_call_ts.get(coin, 0) < 2700):
@@ -538,7 +637,15 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                 f"💼 <b>$1,000 Plan:</b> Margin ${trade['margin']} ({trade['leverage']}x) | Risk: ${trade['risk_usd']}\n\n"
                 f"🧠 <b>Simple Reason:</b>\n{ai_plan['simple_summary']}"
             )
-            kb = {"inline_keyboard": [[{"text": "💼 View Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
+            kb = {
+                "inline_keyboard": [
+                    [
+                        {"text": "⚡ Check Live P&L", "callback_data": "wallet:open"},
+                        {"text": "💼 View Wallet", "callback_data": "menu:wallet"},
+                    ],
+                    [{"text": "🏠 Main Menu", "callback_data": "menu:home"}],
+                ]
+            }
             await tg_send_photo(session, chart_png, caption, ALLOWED_CHAT_IDS, reply_markup=kb)
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
@@ -575,7 +682,11 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:wallet":
-        txt, kb = wallet_menu_view()
+        live_data = None
+        if paper.state["open_trades"]:
+            prices = await fetch_live_prices_safe(session)
+            live_data = paper.compute_live_positions(prices)
+        txt, kb = wallet_menu_view(live_data)
         await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:controls":
@@ -583,7 +694,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:radar":
-        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>BTC & ETH 1H/4H proven radar scan ho raha hai...</b>")
+        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>BTC &amp; ETH 1H/4H proven radar scan ho raha hai...</b>")
         target_id = panel.get("result", {}).get("message_id") or msg_id
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {
@@ -598,10 +709,10 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_edit_text(session, chat_id, target_id, radar_txt, kb)
 
     elif data == "menu:whales":
-        panel = await tg_show_panel(session, chat_id, msg, "🐋 <b>BTC & ETH Live Whale Flow check ho raha hai...</b>")
+        panel = await tg_show_panel(session, chat_id, msg, "🐋 <b>BTC &amp; ETH Live Whale Flow check ho raha hai...</b>")
         target_id = panel.get("result", {}).get("message_id") or msg_id
         whales = await feed.fetch_whale_bias(session)
-        lines = ["🐋 <b>SMART MONEY — BTC & ETH WHALE FLOW</b>", "━━━━━━━━━━━━━━━━━━━━"]
+        lines = ["🐋 <b>SMART MONEY — BTC &amp; ETH WHALE FLOW</b>", "━━━━━━━━━━━━━━━━━━━━"]
         for c in WATCHLIST:
             w = whales[c]
             icon = "🟢" if w["net_bias"] == "BULLISH" else "🔴" if w["net_bias"] == "BEARISH" else "⚪"
@@ -709,18 +820,17 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_edit_text(session, chat_id, target_msg_id, txt, kb)
 
     elif data == "wallet:open":
-        trades = paper.state["open_trades"]
-        if not trades:
-            body = "Abhi koi active trade nahi chal raha (Tradeswim v3 proven 1H/4H setup ka wait kar raha hai)."
+        if not paper.state["open_trades"]:
+            live_data = paper.compute_live_positions({})
+            txt, kb = build_live_trades_view(live_data)
+            await tg_show_panel(session, chat_id, msg, txt, kb)
         else:
-            body = "\n\n".join(
-                f"⚡ <b>{t['coin']} {t['side']} ({t['leverage']}x)</b>\n"
-                f"Entry: {fmt_price(t['entry'])} | SL: {fmt_price(t['stop_loss'])}\n"
-                f"TP1: {fmt_price(t['tp1'])} | TP2: {fmt_price(t['tp2'])} | Risk: ${t['risk_usd']}"
-                for t in trades
-            )
-        kb = {"inline_keyboard": [[{"text": "🔙 Wallet", "callback_data": "menu:wallet"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
-        await tg_show_panel(session, chat_id, msg, f"⚡ <b>ACTIVE PAPER TRADES</b>\n\n{body}", kb)
+            panel = await tg_show_panel(session, chat_id, msg, "⚡ <b>Live market price aur P&amp;L calculate ho raha hai...</b>")
+            target_id = panel.get("result", {}).get("message_id") or msg_id
+            prices = await fetch_live_prices_safe(session)
+            live_data = paper.compute_live_positions(prices)
+            txt, kb = build_live_trades_view(live_data)
+            await tg_edit_text(session, chat_id, target_id, txt, kb)
 
     elif data == "wallet:history":
         closed = paper.state["closed_trades"][-8:]
@@ -750,6 +860,11 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
     elif data == "test:card":
         sample = {"coin": "BTC", "side": "LONG", "leverage": 3, "entry": 46500.00, "last_exit_price": 47450.00, "margin": 200, "fees_paid": 0.60}
         await tg_send_photo(session, render_pnl_card(sample, 1035.20, "Sample Profit Card", 35.20), "✅ Sample Profit Screenshot", chat_id)
+
+    elif data == "ctrl:test_cloud":
+        await paper.save(session)
+        txt, kb = controls_menu_view()
+        await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "ctrl:toggle_auto":
         auto_scan_enabled = not auto_scan_enabled
@@ -808,12 +923,22 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
         txt, kb = main_menu_view()
         await tg_send_text(session, txt, chat_id, kb)
 
+    elif cmd in ("/live", "/trades"):
+        prices = await fetch_live_prices_safe(session) if paper.state["open_trades"] else {}
+        live_data = paper.compute_live_positions(prices)
+        txt, kb = build_live_trades_view(live_data)
+        await tg_send_text(session, txt, chat_id, kb)
+
     elif cmd in ("/wallet", "/status"):
-        txt, kb = wallet_menu_view()
+        live_data = None
+        if paper.state["open_trades"]:
+            prices = await fetch_live_prices_safe(session)
+            live_data = paper.compute_live_positions(prices)
+        txt, kb = wallet_menu_view(live_data)
         await tg_send_text(session, txt, chat_id, kb)
 
     elif cmd == "/scan":
-        loading = await tg_send_text(session, "🔍 BTC & ETH 1H/4H proven radar scan ho raha hai...", chat_id)
+        loading = await tg_send_text(session, "🔍 BTC &amp; ETH 1H/4H proven radar scan ho raha hai...", chat_id)
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {"inline_keyboard": [[{"text": "📈 Charts & AI Sniper", "callback_data": "menu:coins"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
         await tg_send_text(session, radar_txt, chat_id, kb)
@@ -821,7 +946,7 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
 
     elif cmd == "/whales":
         whales = await feed.fetch_whale_bias(session)
-        lines = ["🐋 <b>SMART MONEY — BTC & ETH WHALE FLOW</b>", "━━━━━━━━━━━━━━━━━━━━"]
+        lines = ["🐋 <b>SMART MONEY — BTC &amp; ETH WHALE FLOW</b>", "━━━━━━━━━━━━━━━━━━━━"]
         for c in WATCHLIST:
             w = whales[c]
             lines.append(f"<b>{c}</b>: {w['net_bias']} (Buy: ${w['long_usd']:,.0f} | Sell: ${w['short_usd']:,.0f})")
@@ -855,7 +980,7 @@ async def telegram_ui_loop(session: aiohttp.ClientSession):
                 elif "message" in upd:
                     asyncio.create_task(handle_text_command(session, upd["message"]))
         except Exception as e:
-            print(f"[Telegram UI Loop Warning] {e}")
+            print(f"[Telegram UI Loop Warning] {e}", flush=True)
             await asyncio.sleep(3)
 
 
@@ -880,6 +1005,7 @@ async def health_handler(request):
             "status": "alive",
             "version": "v3-research-proven",
             "cloud_sync": paper.cloud_connected,
+            "cloud_status": paper.cloud_status,
             "wallet_usd": s["balance"],
             "open_trades": s["open_count"],
         }
@@ -894,7 +1020,7 @@ async def start_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"[Server] Tradeswim v3 running on port {PORT}")
+    print(f"[Server] Tradeswim v3 running on port {PORT}", flush=True)
 
     async with aiohttp.ClientSession() as session:
         await paper.load(session)
@@ -902,7 +1028,7 @@ async def start_server():
         txt, kb = main_menu_view()
         await tg_send_text(
             session,
-            "🟢 <b>Tradeswim v3 (Research-Proven BTC & ETH) Online!</b>\n\n" + txt,
+            "🟢 <b>Tradeswim v3 (Cloud Sync + Live P&amp;L) Online!</b>\n\n" + txt,
             ALLOWED_CHAT_IDS,
             reply_markup=kb,
         )

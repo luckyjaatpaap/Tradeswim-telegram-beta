@@ -8,14 +8,16 @@ def _parse_ids(raw: str) -> list:
     return [x.strip() for x in (raw or "").split(",") if x.strip()]
 
 
-# --- TRADESWIM v3: RESEARCH-PROVEN BTC & ETH ENGINE ---
+# --- TRADESWIM v4: PROVEN EMA + SMC SWING SNIPER HYBRID ---
 WATCHLIST = ["BTC", "ETH"]
 PRIMARY_TF = "1h"
 TREND_TF = "4h"
+LTF_TF = "15m"
 
-# Deep history limits taaki EMA 419 & EMA 482 100% accurately converge hon
+# Deep history limits for exact EMA 419/482 + 4H/1H OB + 15m CHoCH
 PRIMARY_CANDLE_LIMIT = 1000
 TREND_CANDLE_LIMIT = 400
+LTF_CANDLE_LIMIT = 160
 
 # 9.3-Year Exhaustive Backtest Proven EMA Pairs (79,401 combinations tested)
 COIN_EMA_CONFIG = {
@@ -31,15 +33,37 @@ COIN_EMA_CONFIG = {
     },
 }
 
+# 9.3-Year Proven SMC Swing v2 Per-Coin Optimization (Option 1 — Max Alpha)
+COIN_SMC_CONFIG = {
+    "BTC": {
+        "entry_mode": "CHOCH_LIMIT",       # V2-3/V2-4: 4H->1H OB + 15m CHoCH + 50% OTE Limit
+        "exit_mode": "RUNNER_BE",          # 30%@2R + BE + 2.5x ATR(1H) Trail + 1H EMA Flip
+        "min_poi": 2,                      # POI 2+ base (1% risk), POI 3+ or SL Hunt = A+ (2% risk)
+        "sl_atr_mult": 0.6,                # 0.6x ATR(1H) structural SL buffer
+        "trail_atr_mult": 2.5,             # Wide runner trail after 2R
+        "limit_expiry_hours": 4.0,         # 16 x 15m bars
+        "max_ob_dist_pct": 5.0,
+    },
+    "ETH": {
+        "entry_mode": "DIRECT_OB_LIMIT",   # V2-8: High POI 3+ 4H->1H OB Edge Limit
+        "exit_mode": "NO_BE_WIDE_TRAIL",   # No early BE! Arm 3.0x ATR(1H) wide trail at 2R
+        "min_poi": 3,                      # Strict High POI 3+ filter (+140.7% OOS, Sharpe +1.83)
+        "sl_atr_mult": 0.6,                # 0.6x ATR(1H) structural SL buffer
+        "trail_atr_mult": 3.0,             # Extra-wide ETH wick-proof runner trail
+        "limit_expiry_hours": 8.0,         # Resting limit order expiry
+        "max_ob_dist_pct": 4.5,
+    },
+}
+
 # Default fallback pair
 EMA_FAST = 42
 EMA_SLOW = 419
 
 # --- $1,000 PAPER TRADING ENGINE SETTINGS ---
 STARTING_CAPITAL = 1000.0
-BASE_RISK_PCT = 0.01            # 1% risk for 75-84 AI score
-HIGH_CONV_RISK_PCT = 0.02       # 2% risk for 85+ A+ AI score
-MAX_OPEN_TRADES = 2             # Max 2 active positions (opposite sides via Correlation Lock)
+BASE_RISK_PCT = 0.01            # 1% risk ($10) for Base Valid Setup
+HIGH_CONV_RISK_PCT = 0.02       # 2% risk ($20) for A+ (POI 3+/SL Hunt/Score 85+)
+MAX_OPEN_TRADES = 2             # Max 2 active/armed positions (Correlation Lock enforced)
 MAX_LEVERAGE = 4.0              # Conservative trend-following leverage cap
 
 # --- PROTECTION & KILL-SWITCH ---
@@ -48,8 +72,9 @@ MAX_CONSECUTIVE_LOSSES = 3      # 3 lagatar SL par auto-freeze
 COOLDOWN_HOURS = 12             # Freeze duration
 
 # --- REALISTIC EXECUTION COSTS ---
-TAKER_FEE_RATE = 0.0005         # 0.05% per side
-SLIPPAGE_RATE = 0.0004          # 0.04% simulated slippage
+MAKER_FEE_RATE = 0.0002         # 0.02% Maker fee on SMC Limit fills & limit TP1
+TAKER_FEE_RATE = 0.0005         # 0.05% Taker fee on SL / EMA-flip market exits
+SLIPPAGE_RATE = 0.0004          # 0.04% slippage on stop/market exits (0% on limit fills)
 
 # --- HIGH-IMPACT SESSION SHIELD (UTC Hours) ---
 DANGER_UTC_WINDOWS = [

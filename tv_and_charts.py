@@ -101,38 +101,80 @@ def render_trade_chart(
     signal: dict = None,
     quant: dict = None,
     timeframe: str = "1h",
+    smc_obs: list = None,
+    setup: dict = None,
 ) -> bytes:
-    """HD TradingView Dark Chart + Volume + Per-Coin Research-Proven Fast/Slow EMAs."""
+    """
+    Tradeswim v4 HD Dark Chart:
+      - Candlesticks + Volume
+      - Proven 1H / 4H EMAs (or 20/50 local structure EMAs on 15m chart)
+      - Shaded Active 4H->1H Smart Money Order Block Zones (with POI tags)
+      - Non-overlapping LIMIT / SL / 2R GATE / CHoCH markers
+    """
     W, H = 1200, 720
-    img = Image.new("RGB", (W, H), "#131722")
-    draw = ImageDraw.Draw(img)
+    base = Image.new("RGBA", (W, H), (19, 23, 34, 255))
+    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(base)
+    odraw = ImageDraw.Draw(overlay)
 
     f_title = _get_font(28)
-    f_badge = _get_font(20)
-    f_sub = _get_font(18)
-    f_axis = _get_font(17)
-    f_tag = _get_font(16)
+    f_badge = _get_font(19)
+    f_sub = _get_font(17)
+    f_axis = _get_font(16)
+    f_tag = _get_font(15)
 
-    fast_p, slow_p = get_coin_ema_pair(coin, timeframe)
+    tf_low = timeframe.lower()
+    if tf_low in ("1h", "4h", "1d"):
+        fast_p, slow_p = get_coin_ema_pair(coin, tf_low)
+    else:
+        fast_p, slow_p = (20, 50)
+
     view = candles[-72:]
     closes_all = [c["c"] for c in candles]
     ema_fast_all = calc_ema(closes_all, fast_p)
     ema_slow_all = calc_ema(closes_all, slow_p)
-    live_rsi = quant["rsi_1h"] if (quant and timeframe.lower() == "1h") else calc_rsi(closes_all, 14)
+    live_rsi = quant["rsi_1h"] if (quant and tf_low == "1h") else calc_rsi(closes_all, 14)
 
-    highs = [c["h"] for c in view]
-    lows = [c["l"] for c in view]
+    c_highs = [c["h"] for c in view]
+    c_lows = [c["l"] for c in view]
+    raw_max = max(c_highs)
+    raw_min = min(c_lows)
+
+    highs = list(c_highs)
+    lows = list(c_lows)
+
     for s_all in (ema_fast_all, ema_slow_all):
         if len(s_all) >= len(view):
             seg = s_all[-len(view):]
             highs.append(max(seg))
             lows.append(min(seg))
 
-    if signal:
+    # Filter OBs to those reasonably close to visible candles (prevent chart squashing)
+    visible_obs = []
+    if smc_obs:
+        for ob in smc_obs:
+            if ob["low"] <= raw_max * 1.12 and ob["high"] >= raw_min * 0.88:
+                visible_obs.append(ob)
+    if setup and setup.get("ob"):
+        sob = setup["ob"]
+        if not any(abs(o["low"] - sob["low"]) < 1e-6 and abs(o["high"] - sob["high"]) < 1e-6 for o in visible_obs):
+            visible_obs.insert(0, sob)
+        highs.append(float(sob["high"]))
+        lows.append(float(sob["low"]))
+
+    # Include setup or signal price levels in scale
+    if setup:
+        for k in ("limit_price", "stop_loss", "tp_2r", "choch_level"):
+            v = float(setup.get(k) or 0)
+            if v > 0:
+                highs.append(v)
+                lows.append(v)
+    elif signal:
         for k in ("entry", "stop_loss", "tp1", "tp2", "tp3"):
-            if signal.get(k):
-                highs.append(float(signal[k]))
-                lows.append(float(signal[k]))
+            v = float(signal.get(k) or 0)
+            if v > 0:
+                highs.append(v)
+                lows.append(v)
 
     p_max = max(highs)
     p_min = min(lows)
@@ -140,55 +182,105 @@ def render_trade_chart(
     p_max += pad
     p_min -= pad
 
-    left, top, right, price_bottom = 28, 108, 1010, 560
+    left, top, right, price_bottom = 28, 108, 1005, 560
     vol_top, vol_bottom = 572, 665
     chart_w = right - left
     chart_h = price_bottom - top
 
     def py(price: float) -> int:
-        return int(top + (p_max - price) / (p_max - p_min) * chart_h)
+        y = int(top + (p_max - price) / max(p_max - p_min, 1e-9) * chart_h)
+        return max(top + 4, min(price_bottom - 4, y))
+
+    # 1. Draw translucent SMC Order Block zones first (behind candles)
+    for ob in visible_obs[:4]:
+        y_top = py(float(ob["high"]))
+        y_bot = py(float(ob["low"]))
+        if abs(y_bot - y_top) < 8:
+            y_top = max(top + 4, y_top - 4)
+            y_bot = min(price_bottom - 4, y_bot + 4)
+
+        is_bull = ob.get("dir", 1) == 1
+        fill_rgba = (38, 166, 154, 48) if is_bull else (239, 83, 80, 48)
+        border_rgba = (38, 166, 154, 175) if is_bull else (239, 83, 80, 175)
+        odraw.rectangle([(left, y_top), (right, y_bot)], fill=fill_rgba, outline=border_rgba, width=2)
+
+        lbl = f"{ob.get('tf', '1H')} {'BULL' if is_bull else 'BEAR'} OB • POI {ob.get('poi', 2)}"
+        txt_col = (128, 255, 224, 235) if is_bull else (255, 168, 168, 235)
+        odraw.text((left + 10, max(top + 4, y_top + 3)), lbl, fill=txt_col, font=f_tag)
+
+    base = Image.alpha_composite(base, overlay)
+    draw = ImageDraw.Draw(base)
+
+    # 2. Prepare price-level pills (for grid clearance & non-overlapping labels)
+    level_items = []
+    if setup:
+        level_items.append(("LIMIT", float(setup["limit_price"]), "#2962ff", "#ffffff"))
+        level_items.append(("SL", float(setup["stop_loss"]), "#ef5350", "#ffffff"))
+        if float(setup.get("tp_2r") or 0) > 0:
+            level_items.append(("2R RUN", float(setup["tp_2r"]), "#00e676", "#0b0e14"))
+        if float(setup.get("choch_level") or 0) > 0:
+            level_items.append(("CHoCH", float(setup["choch_level"]), "#f2c94c", "#0b0e14"))
+    elif signal:
+        for lbl, key, col, tcol in (
+            ("ENTRY", "entry", "#2962ff", "#ffffff"),
+            ("SL", "stop_loss", "#ef5350", "#ffffff"),
+            ("TP1", "tp1", "#26a69a", "#0b0e14"),
+            ("TP2", "tp2", "#00e676", "#0b0e14"),
+            ("TP3", "tp3", "#69f0ae", "#0b0e14"),
+        ):
+            v = float(signal.get(key) or 0)
+            if v > 0:
+                level_items.append((lbl, v, col, tcol))
 
     last_px = view[-1]["c"]
     cur_y = py(last_px)
+    pill_ys = [cur_y] + [py(v) for _, v, _, _ in level_items]
 
-    pill_ys = [cur_y]
-    if signal:
-        for k in ("entry", "stop_loss", "tp1", "tp2", "tp3"):
-            if signal.get(k):
-                pill_ys.append(py(float(signal[k])))
-
+    # 3. Horizontal Grid & Axis Labels
     for i in range(6):
         y = top + int(chart_h * i / 5)
         draw.line([(left, y), (right, y)], fill="#1e222d", width=1)
-        if not any(abs(y - py_val) < 26 for py_val in pill_ys):
+        if not any(abs(y - py_val) < 28 for py_val in pill_ys):
             p_val = p_max - (p_max - p_min) * i / 5
-            draw.text((right + 12, y - 10), fmt_price(p_val), fill="#9598a1", font=f_axis)
+            draw.text((right + 12, y - 9), fmt_price(p_val), fill="#9598a1", font=f_axis)
 
     draw.line([(right, top), (right, vol_bottom)], fill="#2a2e39", width=2)
     draw.line([(left, vol_top - 6), (right, vol_top - 6)], fill="#1e222d", width=1)
 
+    # 4. Header Bar
     draw.rectangle([(0, 0), (W, 92)], fill="#1b202e")
-    side_txt = signal["decision"] if signal else "LIVE SCAN"
-    badge_col = "#26a69a" if side_txt == "LONG" else "#ef5350" if side_txt == "SHORT" else "#2962ff"
-    draw.rounded_rectangle([(24, 22), (185, 68)], radius=8, fill=badge_col)
-    draw.text((42, 33), side_txt, fill="#ffffff", font=f_badge)
+    if setup:
+        side_txt = f"SMC {setup['side']}"
+        badge_col = "#26a69a" if setup["side"] == "LONG" else "#ef5350"
+    elif signal:
+        side_txt = signal["decision"]
+        badge_col = "#26a69a" if side_txt == "LONG" else "#ef5350" if side_txt == "SHORT" else "#2962ff"
+    else:
+        side_txt = "EMA + SMC"
+        badge_col = "#2962ff"
+
+    draw.rounded_rectangle([(20, 22), (195, 68)], radius=8, fill=badge_col)
+    draw.text((34, 34), side_txt, fill="#ffffff", font=f_badge)
 
     first_px = view[0]["o"]
     pct_chg = ((last_px - first_px) / first_px * 100.0) if first_px else 0.0
     chg_col = "#26a69a" if pct_chg >= 0 else "#ef5350"
     chg_sign = "+" if pct_chg >= 0 else ""
 
-    draw.text((208, 16), f"{coin}/USDT ({timeframe.upper()})   {fmt_price(last_px)}", fill="#ffffff", font=f_title)
+    draw.text((212, 16), f"{coin}/USDT ({timeframe.upper()})   {fmt_price(last_px)}", fill="#ffffff", font=f_title)
     draw.text((885, 22), f"{chg_sign}{pct_chg:.2f}%", fill=chg_col, font=f_title)
 
     tv_rating = tv_data.get("rating", "NEUTRAL")
     tv_col = "#26a69a" if "BUY" in tv_rating else "#ef5350" if "SELL" in tv_rating else "#d1d4dc"
-    draw.text((208, 56), f"TV ({timeframe.upper()}): ", fill="#9598a1", font=f_sub)
-    draw.text((312, 56), tv_rating, fill=tv_col, font=f_sub)
-    draw.text((480, 56), f"|  RSI: {live_rsi}  |  ", fill="#9598a1", font=f_sub)
-    draw.text((645, 56), f"EMA{fast_p}", fill="#f2c94c", font=f_sub)
-    draw.text((745, 56), f"EMA{slow_p}", fill="#2962ff", font=f_sub)
+    draw.text((212, 56), f"TV({timeframe.upper()}): ", fill="#9598a1", font=f_sub)
+    draw.text((302, 56), tv_rating, fill=tv_col, font=f_sub)
+    draw.text((462, 56), f"|  RSI: {live_rsi}  |  ", fill="#9598a1", font=f_sub)
+    draw.text((622, 56), f"EMA{fast_p}", fill="#f2c94c", font=f_sub)
+    draw.text((712, 56), f"EMA{slow_p}", fill="#2962ff", font=f_sub)
+    if visible_obs:
+        draw.text((818, 56), f"|  OBs: {len(visible_obs)}", fill="#26a69a", font=f_sub)
 
+    # 5. Candlesticks & Volume
     max_vol = max((c["v"] for c in view), default=1.0) or 1.0
     step_x = chart_w / len(view)
     candle_w = max(5, int(step_x * 0.64))
@@ -214,6 +306,7 @@ def render_trade_chart(
             fill=col,
         )
 
+    # 6. EMA Lines
     for series_all, col in ((ema_fast_all, "#f2c94c"), (ema_slow_all, "#2962ff")):
         if len(series_all) >= 2:
             n = min(len(series_all), len(view))
@@ -225,39 +318,41 @@ def render_trade_chart(
             ]
             draw.line(pts, fill=col, width=3)
 
+    # 7. Current Price Dotted Line
     cur_col = "#26a69a" if view[-1]["c"] >= view[-1]["o"] else "#ef5350"
     for x in range(left, right, 12):
         draw.line([(x, cur_y), (min(x + 6, right), cur_y)], fill=cur_col, width=1)
-    if not signal:
-        draw.rounded_rectangle([(right + 4, cur_y - 14), (W - 8, cur_y + 14)], radius=5, fill=cur_col)
-        draw.text((right + 12, cur_y - 10), fmt_price(last_px), fill="#ffffff", font=f_tag)
 
-    if signal:
-        levels = [
-            ("ENTRY", signal.get("entry"), "#2962ff"),
-            ("SL", signal.get("stop_loss"), "#ef5350"),
-            ("TP1", signal.get("tp1"), "#26a69a"),
-            ("TP2", signal.get("tp2"), "#00e676"),
-            ("TP3", signal.get("tp3"), "#69f0ae"),
-        ]
-        for lbl, val, col in levels:
-            if not val:
-                continue
-            y = py(float(val))
+    if not level_items:
+        draw.rounded_rectangle([(right + 4, cur_y - 13), (W - 8, cur_y + 13)], radius=5, fill=cur_col)
+        draw.text((right + 12, cur_y - 9), fmt_price(last_px), fill="#ffffff", font=f_tag)
+    else:
+        # Draw dashed lines at exact y, and de-overlap right-axis pills
+        drawn_pills = []
+        for lbl, val, col, tcol in sorted(level_items, key=lambda x: py(x[1])):
+            y_line = py(val)
             for x in range(left, right, 16):
-                draw.line([(x, y), (min(x + 9, right), y)], fill=col, width=2)
-            draw.rounded_rectangle([(right + 4, y - 14), (W - 8, y + 14)], radius=5, fill=col)
-            draw.text((right + 10, y - 10), f"{lbl} {fmt_price(val)}", fill="#0b0e14", font=f_tag)
+                draw.line([(x, y_line), (min(x + 9, right), y_line)], fill=col, width=2)
+
+            y_pill = y_line
+            for prev_y in drawn_pills:
+                if abs(y_pill - prev_y) < 28:
+                    y_pill = prev_y + 28
+            y_pill = min(price_bottom - 14, max(top + 14, y_pill))
+            drawn_pills.append(y_pill)
+
+            draw.rounded_rectangle([(right + 4, y_pill - 13), (W - 6, y_pill + 13)], radius=5, fill=col)
+            draw.text((right + 9, y_pill - 9), f"{lbl} {fmt_price(val)}", fill=tcol, font=f_tag)
 
     draw.text(
         (28, 682),
-        f"Tradeswim v3 Research-Proven ({coin} {timeframe.upper()} EMA {fast_p}/{slow_p})  •  $1,000 Paper Engine",
+        f"Tradeswim v4 Hybrid ({coin} {timeframe.upper()} EMA {fast_p}/{slow_p} + 4H/1H SMC OB)  •  $1,000 Paper Engine",
         fill="#6b7280",
         font=f_tag,
     )
 
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    base.convert("RGB").save(buf, format="PNG")
     return buf.getvalue()
 
 
@@ -315,7 +410,7 @@ def render_pnl_card(trade: dict, new_balance: float, reason: str, pnl_usd: float
 
     draw.text(
         (45, 472),
-        "Tradeswim v3 (Research-Proven BTC & ETH)  •  30-Day Paper Challenge",
+        "Tradeswim v4 (Proven EMA + SMC Swing Sniper)  •  30-Day Paper Challenge",
         fill="#607d8b",
         font=f_small,
     )

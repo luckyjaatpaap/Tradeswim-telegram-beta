@@ -43,6 +43,20 @@ def _model_priority(name: str) -> tuple:
     return (is_flash, ver, not_lite, not_preview, is_latest)
 
 
+def _format_whale_summary(wb: dict) -> str:
+    if not wb:
+        return "Unavailable"
+    t1h_pct = wb.get("taker_1h_buy_pct")
+    oi_1h = wb.get("oi_1h_delta_pct")
+    pro_1h = wb.get("top_trader_long_pct")
+    return (
+        f"Net={wb.get('net_bias', 'NEUTRAL')} | "
+        f"1H Futures Taker={wb.get('taker_1h_bias', 'N/A')} ({t1h_pct}% Buy) | "
+        f"1H OI Delta={oi_1h}% | 1H Pro Long={pro_1h}% | "
+        f"Live Tape={wb.get('tape_bias', 'NEUTRAL')} (Buy ${wb.get('long_usd', 0):,.0f} vs Sell ${wb.get('short_usd', 0):,.0f})"
+    )
+
+
 async def _discover_models(session: aiohttp.ClientSession) -> list:
     global _discovered_models
     if _discovered_models:
@@ -204,41 +218,42 @@ async def review_smc_setup(
     balance: float,
 ) -> dict:
     """
-    Tradeswim v4 SMC Sniper Council:
-    Validates a math-proven SMC Limit Setup (Limit Price & 0.6x ATR SL are locked by SMC Engine).
-    AI scores confluence (0-100), approves/vetoes obvious traps, and writes simple Hinglish summary.
+    Tradeswim v4.5 SMC Sniper Council:
+    Validates math-proven SMC Limit Setup + 1H Synced Futures Taker/OI + Anti-Repeat Mistake Audit.
     """
     setup = smc["setup"]
     ob = setup["ob"]
-    lessons_text = "\n".join(past_lessons[-5:]) if past_lessons else "Abhi koi purani galti nahi hai."
+    lessons_text = "\n".join(f"- {x}" for x in past_lessons[-10:]) if past_lessons else "- Abhi koi purani galti nahi hai."
+    whale_str = _format_whale_summary(quant.get("whale_bias"))
 
     prompt = f"""
-Tum Tradeswim v4 (Proven EMA + SMC Sniper) ke Elite Risk & Confluence Council ho.
-Hamara SMC Engine 9.3 saal ke backtest par proven exact Limit Entry & Structural SL calculate kar chuka hai. Tumhara kaam hai confluence check karke APPROVE ya SKIP dena.
+Tum Tradeswim v4.5 (BTC-Focused Proven EMA + SMC Sniper) ke Elite Risk & Self-Learning Council ho.
+Hamara SMC Engine 9.3 saal ke backtest par proven exact Limit Entry & 0.6x ATR(1H) SL lock kar chuka hai.
+Tumhara kaam hai 1H Futures Orderflow + Purani Galtiyon (Anti-Repeat Audit) ke basis par APPROVE ya SKIP dena.
 
 PROVEN SMC + EMA SETUP ({quant['coin']}/USDT):
-- Proposed Action: {setup['side']} via {setup['entry_mode']}
+- Action: {setup['side']} via {setup['entry_mode']}
 - Trigger: {setup['trigger_label']}
-- Order Block Zone: {ob['tf']} [{ob['low']} - {ob['high']}] | POI Score: {setup['poi_score']}/5 | FVG={ob['has_fvg']} | BOS={ob['has_bos']} | Refined={ob['refined']}
-- SL Hunting Confirmed: {setup['sl_hunt']} | A+ Tier: {setup['is_a_plus']}
-- Exact Limit Entry: {setup['limit_price']} | Structural SL (0.6x ATR1H): {setup['stop_loss']} ({setup['sl_dist_pct']}% risk dist)
-- 2R Runner Milestone: {setup['tp_2r']} | Exit Style: {setup['exit_mode']}
+- Order Block: {ob['tf']} [{ob['low']} - {ob['high']}] | POI: {setup['poi_score']}/5 | FVG={ob['has_fvg']} | BOS={ob['has_bos']} | Refined={ob['refined']}
+- SL Hunting Confirmed: {setup['sl_hunt']} | A+ Tier (1.5% risk): {setup['is_a_plus']}
+- Exact Limit Entry: {setup['limit_price']} | Structural SL: {setup['stop_loss']} ({setup['sl_dist_pct']}% risk dist)
+- 2R Runner Gate: {setup['tp_2r']} | Exit Style: {setup['exit_mode']}
+- Momentum Spike Guard: {smc.get('momentum_status', 'CLEAR')}
 - Live Price: {quant['price']} | 1H EMA({quant['ema_fast_1h_period']}/{quant['ema_slow_1h_period']}): {quant['ema_1h_trend']} | 4H EMA: {quant['ema_4h_trend']}
 - RSI(1h): {quant['rsi_1h']} | ADX(1h): {quant['adx_1h']}
-- Funding APR: {quant['funding_apr_pct']}% ({quant['funding_signal']}) | OI Change: {quant['oi_change_pct']}%
-- Live Whale Orderflow: {quant['whale_bias']}
+- Funding APR: {quant['funding_apr_pct']}% ({quant['funding_signal']}) | Snap OI Change: {quant['oi_change_pct']}%
+- 1H Synced Whale & Futures Flow: {whale_str}
 - TradingView (1H): {tv_data}
-- BTC Macro Guard: {quant['btc_guard']}
 - Current Wallet: ${balance}
 
-PURANI GALTIYON SE SEEKH:
+SELF-LEARNING JOURNAL (PURANI GALTIYAN — REPEAT MAT KARNA):
 {lessons_text}
 
 STRICT APPROVAL RULES:
-1. Kyunki Dual EMA + Valid OB + SMC rules pehle se pass ho chuke hain, default bias APPROVE rakho (score 75-92) jab tak koi extreme red flag na ho (jaise Funding extreme against ho ya BTC Macro Guard block kar raha ho).
-2. Agar A+ setup hai (POI >= 3 ya SL Hunt confirmed + whales aligned), toh score 85-95 do.
-3. Agar clear trap dikhe (jaise Funding extreme overheated same side + heavy opposite whale dumping), toh decision "SKIP" aur score < 70 do.
-4. "simple_summary" ko 2-3 chhoti, ekdum aasaan Romanized Hindi lines mein likho.
+1. Dual EMA + Valid OB + Momentum Guard already pass ho chuke hain, isliye default bias APPROVE (score 76-92) rakho jab tak clear trap na ho.
+2. Agar 1H Futures Taker Flow + OI Delta setup ke favor mein hain aur POI >= 3 ya SL Hunt hai, toh A+ score 85-95 do.
+3. ANTI-REPEAT VETO: Agar yeh setup purane lessons wali exact galti repeat kar raha hai YA 1H Futures Taker (>60% opposite) + OI surge strongly trade ke against ja raha hai, toh decision "SKIP" aur score < 70 do.
+4. "simple_summary" ko 2-3 chhoti, ekdum aasaan Romanized Hindi lines mein likho (1H flow aur risk clarity ke saath).
 
 Return ONLY valid JSON:
 {{
@@ -254,7 +269,6 @@ Return ONLY valid JSON:
         summary = str(res.get("simple_summary") or setup["trigger_label"])
         return {"decision": dec, "score": score, "simple_summary": summary}
     except Exception as e:
-        # Fallback: Proven quantitative SMC setup ko API 429 ki wajah se miss mat hone do
         fallback_score = 86 if setup["is_a_plus"] else 78
         return {
             "decision": "APPROVE",
@@ -271,32 +285,35 @@ async def run_ai_council(
     balance: float,
     smc: dict = None,
 ) -> dict:
-    """Manual 'Ask AI Council' on-demand consultant showing full EMA + SMC perspective."""
-    lessons_text = "\n".join(past_lessons[-5:]) if past_lessons else "Abhi koi purani galti nahi hai."
+    """Manual 'Ask AI Council' on-demand consultant with full EMA + SMC + 1H Whale context."""
+    lessons_text = "\n".join(f"- {x}" for x in past_lessons[-8:]) if past_lessons else "- Abhi koi purani galti nahi hai."
+    whale_str = _format_whale_summary(quant.get("whale_bias"))
     smc_block = "No SMC data."
     if smc:
         nob = smc.get("nearest_ob")
         ob_txt = f"{nob['tf']} {nob['side']} OB [{nob['low']} - {nob['high']}] (POI {nob['poi']})" if nob else "None"
         smc_block = (
             f"Mode={smc['entry_mode']} | Status={smc['summary_text']} | "
+            f"Momentum={smc.get('momentum_status', 'CLEAR')} | "
             f"Aligned OBs={smc['aligned_ob_count']} | Nearest OB={ob_txt} | SL Hunt={smc['sl_hunt_seen']}"
         )
 
     prompt = f"""
-Tum Tradeswim v4 ke Elite Quant + SMC AI Council ho (BTC & ETH Swing Specialist).
+Tum Tradeswim v4.5 ke Elite Quant + SMC AI Council ho (BTC Specialist).
 
 LIVE DATA ({quant['coin']}/USDT):
 - Live Price: {quant['price']} | ATR(1h): {quant['atr_1h']} | RSI(1h): {quant['rsi_1h']} | ADX(1h): {quant['adx_1h']}
 - 1H Proven EMA ({quant['ema_fast_1h_period']}/{quant['ema_slow_1h_period']}): {quant['ema_1h_trend']} | 4H Proven EMA: {quant['ema_4h_trend']} | Alignment: {quant['aligned_bias']}
 - SMC Engine Status: {smc_block}
-- Funding APR: {quant['funding_apr_pct']}% ({quant['funding_signal']}) | Whale Flow: {quant['whale_bias']}
-- TradingView (1H): {tv_data} | BTC Macro Guard: {quant['btc_guard']} | Wallet: ${balance}
+- Funding APR: {quant['funding_apr_pct']}% ({quant['funding_signal']})
+- 1H Synced Whale & Futures Flow: {whale_str}
+- TradingView (1H): {tv_data} | Wallet: ${balance}
 
-PURANI SEEKH:
+SELF-LEARNING JOURNAL:
 {lessons_text}
 
 RULES:
-1. Kabhi 1H/4H Proven EMA trend ke against advice mat do. Agar Dual EMA mixed hai toh SKIP do.
+1. Kabhi 1H/4H Proven EMA trend ke against advice mat do. Agar Dual EMA mixed hai ya Momentum Guard blocked hai toh SKIP do.
 2. Agar SMC OB/CHoCH setup clear hai toh Limit Entry + Structural SL + 2R Runner plan batao, warna WAIT / SKIP do.
 3. "simple_summary" ko 2-3 aasaan Romanized Hindi lines mein likho.
 
@@ -318,17 +335,21 @@ Return ONLY valid JSON:
 
 
 async def generate_postmortem_lesson(session: aiohttp.ClientSession, trade: dict, reason: str) -> str:
+    outcome = "WIN" if float(trade.get("realized_pnl", 0)) > 0 else "LOSS"
     prompt = f"""
-Yeh Tradeswim v4 crypto paper trade close ho gaya:
-Coin: {trade['coin']} | Side: {trade['side']} | Mode: {trade.get('entry_mode', 'EMA')} | Score: {trade['score']}
+Yeh Tradeswim v4.5 crypto paper trade close hua hai — isse ek concrete future trading rule seekho:
+Coin: {trade['coin']} | Side: {trade['side']} | Outcome: {outcome}
+Mode: {trade.get('entry_mode', 'SMC')} | OB: {trade.get('ob_tf', '1H')} (POI {trade.get('poi_score', 2)}) | SL Hunt: {trade.get('sl_hunt', False)} | Score: {trade['score']}
 Entry: {trade['entry']} | Exit: {trade.get('last_exit_price')} | Net PnL: ${trade['realized_pnl']}
-Close Reason: {reason} | Original Plan: {trade.get('summary')}
+Close Reason: {reason}
+Original Plan: {trade.get('summary')}
 
-Is trade se 1 chhota aur practical lesson (max 20 words, simple Hinglish) JSON mein do:
+Is trade se 1 sharp, actionable rule (max 24 words, simple Hinglish) JSON mein do jo agle trade mein galti rokne ya winning habit repeat karne mein kaam aaye:
 {{"lesson": "..."}}
 """
     try:
         res = await ask_ai_json(session, prompt)
-        return f"[{trade['coin']} {trade['side']}] {res.get('lesson', 'Trend aur SMC discipline rakho.')}"
+        tag = f"{trade['coin']} {trade['side']} {outcome}"
+        return f"[{tag}] {res.get('lesson', 'Trend, 1H flow aur SMC discipline follow karo.')}"
     except Exception:
         return f"[{trade['coin']}] Trade closed ({reason}), PnL: ${trade['realized_pnl']}"

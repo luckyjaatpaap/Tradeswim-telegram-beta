@@ -8,8 +8,11 @@ def _parse_ids(raw: str) -> list:
     return [x.strip() for x in (raw or "").split(",") if x.strip()]
 
 
-# --- TRADESWIM v4: PROVEN EMA + SMC SWING SNIPER HYBRID ---
+# --- TRADESWIM v4.5: BTC 100% SNIPER + ETH SLEEP MODE ---
 WATCHLIST = ["BTC", "ETH"]
+PRIMARY_COIN = "BTC"
+ETH_DEFAULT_ENABLED = False     # Default Sleep Mode (Bot ke Controls se kabhi bhi ON kar sakte ho)
+
 PRIMARY_TF = "1h"
 TREND_TF = "4h"
 LTF_TF = "15m"
@@ -27,33 +30,37 @@ COIN_EMA_CONFIG = {
         "1d": (2, 50),
     },
     "ETH": {
-        "1h": (37, 482),   # +192.2% OOS ROI | 5/5 WF Folds
+        "1h": (37, 482),   # +192.2% OOS ROI | 5/5 WF Folds (Ready whenever woken up)
         "4h": (2, 169),    # +272.3% OOS ROI | 5/5 WF Folds
         "1d": (7, 114),
     },
 }
 
-# 9.3-Year Proven SMC Swing v2 Per-Coin Optimization (Option 1 — Max Alpha)
+# 9.3-Year Proven SMC Swing v2 Per-Coin Optimization
 COIN_SMC_CONFIG = {
     "BTC": {
         "entry_mode": "CHOCH_LIMIT",       # V2-3/V2-4: 4H->1H OB + 15m CHoCH + 50% OTE Limit
         "exit_mode": "RUNNER_BE",          # 30%@2R + BE + 2.5x ATR(1H) Trail + 1H EMA Flip
-        "min_poi": 2,                      # POI 2+ base (1% risk), POI 3+ or SL Hunt = A+ (2% risk)
+        "min_poi": 2,                      # POI 2+ base (1% risk), POI 3+ or SL Hunt = A+ (1.5% risk)
         "sl_atr_mult": 0.6,                # 0.6x ATR(1H) structural SL buffer
         "trail_atr_mult": 2.5,             # Wide runner trail after 2R
         "limit_expiry_hours": 4.0,         # 16 x 15m bars
         "max_ob_dist_pct": 5.0,
     },
     "ETH": {
-        "entry_mode": "DIRECT_OB_LIMIT",   # V2-8: High POI 3+ 4H->1H OB Edge Limit
+        "entry_mode": "DIRECT_OB_LIMIT",   # V2-8: High POI 3+ 4H->1H OB Edge Limit (Sleep until enabled)
         "exit_mode": "NO_BE_WIDE_TRAIL",   # No early BE! Arm 3.0x ATR(1H) wide trail at 2R
-        "min_poi": 3,                      # Strict High POI 3+ filter (+140.7% OOS, Sharpe +1.83)
-        "sl_atr_mult": 0.6,                # 0.6x ATR(1H) structural SL buffer
-        "trail_atr_mult": 3.0,             # Extra-wide ETH wick-proof runner trail
-        "limit_expiry_hours": 8.0,         # Resting limit order expiry
+        "min_poi": 3,
+        "sl_atr_mult": 0.6,
+        "trail_atr_mult": 3.0,
+        "limit_expiry_hours": 8.0,
         "max_ob_dist_pct": 4.5,
     },
 }
+
+# Momentum Spike / Exhaustion Guard (Stops entering against violent pumps/dumps)
+MOMENTUM_15M_SPIKE_ATR = 1.45   # Opposing 15m candle body >= 1.45x ATR(15m) -> block
+MOMENTUM_1H_SURGE_ATR = 1.55    # Opposing 1H marubozu body >= 1.55x ATR(1H) -> block & cancel pending
 
 # Default fallback pair
 EMA_FAST = 42
@@ -61,8 +68,8 @@ EMA_SLOW = 419
 
 # --- $1,000 PAPER TRADING ENGINE SETTINGS ---
 STARTING_CAPITAL = 1000.0
-BASE_RISK_PCT = 0.01            # 1% risk ($10) for Base Valid Setup
-HIGH_CONV_RISK_PCT = 0.02       # 2% risk ($20) for A+ (POI 3+/SL Hunt/Score 85+)
+BASE_RISK_PCT = 0.01            # 1.0% risk ($10) for Base Valid Setup
+HIGH_CONV_RISK_PCT = 0.015      # 1.5% risk ($15) for A+ Sniper (Smooth Equity Cap)
 MAX_OPEN_TRADES = 2             # Max 2 active/armed positions (Correlation Lock enforced)
 MAX_LEVERAGE = 4.0              # Conservative trend-following leverage cap
 

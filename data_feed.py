@@ -178,7 +178,7 @@ class MarketDataFeed:
                 }
             return snapshot
         except Exception as e:
-            print(f"[Snapshot Fallback 1 -> Binance] {e}")
+            print(f"[Snapshot Fallback 1 -> Binance] {e}", flush=True)
             try:
                 return await self._fetch_binance_snapshot_fallback(session)
             except Exception:
@@ -187,7 +187,6 @@ class MarketDataFeed:
     async def _fetch_okx_candles_paginated(
         self, session: aiohttp.ClientSession, coin: str, interval: str, limit: int
     ) -> list:
-        """OKX multi-page candle fetch taaki 600-1000 candles mil sakein (for EMA 419/482)."""
         bar = OKX_BAR_MAP.get(interval, "1H")
         collected = []
         seen_ts = set()
@@ -232,19 +231,13 @@ class MarketDataFeed:
     async def fetch_candles(
         self, session: aiohttp.ClientSession, coin: str, interval: str = "1h", limit: int = 1000
     ) -> list:
-        """
-        Deep 1000-candle fetcher for exact EMA 419 / EMA 482 warmup.
-        Primary: Binance Data Vision (1000 in 1 call)
-        Fallback 1: Gate.io (1000 in 1 call)
-        Fallback 2: OKX Paginated
-        Fallback 3: Hyperliquid
-        """
+        """Deep 1000-candle fetcher: Binance Data Vision -> Gate.io -> OKX Paginated -> Hyperliquid."""
         tf = interval.lower()
         req_limit = min(max(limit, 120), 1000)
         min_acceptable = min(req_limit, 600) if req_limit >= 600 else min(req_limit, 100)
         best_backup = []
 
-        # 1. Binance Data Vision (Global mirror, supports 1000 candles in 1 call)
+        # 1. Binance Data Vision
         try:
             url = f"{BINANCE_DATA_URL}/klines"
             params = {"symbol": f"{coin}USDT", "interval": tf, "limit": req_limit}
@@ -268,9 +261,9 @@ class MarketDataFeed:
                         if len(candles) > len(best_backup):
                             best_backup = candles
         except Exception as e:
-            print(f"[Binance Candles Fallback {coin} {tf}] {e}")
+            print(f"[Binance Candles Fallback {coin} {tf}] {e}", flush=True)
 
-        # 2. Gate.io (Supports up to 1000 candles in 1 call, zero geo-block)
+        # 2. Gate.io
         try:
             url = f"{GATE_API_URL}/spot/candlesticks"
             params = {"currency_pair": f"{coin}_USDT", "interval": tf, "limit": req_limit}
@@ -295,16 +288,16 @@ class MarketDataFeed:
                         if len(candles) > len(best_backup):
                             best_backup = candles
         except Exception as e:
-            print(f"[Gate Candles Fallback {coin} {tf}] {e}")
+            print(f"[Gate Candles Fallback {coin} {tf}] {e}", flush=True)
 
-        # 3. OKX Paginated Fallback
+        # 3. OKX Paginated
         okx_candles = await self._fetch_okx_candles_paginated(session, coin, tf, req_limit)
         if len(okx_candles) >= min_acceptable:
             return okx_candles
         if len(okx_candles) > len(best_backup):
             best_backup = okx_candles
 
-        # 4. Hyperliquid Fallback
+        # 4. Hyperliquid
         try:
             end_ms = int(time.time() * 1000)
             start_ms = end_ms - (req_limit * INTERVAL_MS.get(tf, 3600000))
@@ -338,10 +331,56 @@ class MarketDataFeed:
 
         return best_backup
 
-    async def _fetch_top_trader_long_pct(self, session: aiohttp.ClientSession, coin: str):
+    # ================= UPGRADE 3: 1H SYNCED WHALE & FUTURES OI FLOW =================
+
+    async def _fetch_okx_1h_taker_volume(self, session: aiohttp.ClientSession, coin: str):
+        """OKX 1H Futures Taker Buy vs Sell Volume (synced with our 1H/4H Swing Engine)."""
+        try:
+            url = f"{OKX_API_URL}/rubik/stat/taker-volume"
+            params = {"ccy": coin, "instType": "CONTRACTS", "period": "1H"}
+            async with session.get(url, params=params, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    rows = data.get("data", [])
+                    if rows:
+                        # OKX schema: [ts, sellVol, buyVol] (newest first)
+                        sell_1h = float(rows[0][1])
+                        buy_1h = float(rows[0][2])
+                        tot = buy_1h + sell_1h
+                        buy_pct = round((buy_1h / tot) * 100.0, 1) if tot > 0 else 50.0
+                        return {
+                            "buy_1h": round(buy_1h, 0),
+                            "sell_1h": round(sell_1h, 0),
+                            "buy_1h_pct": buy_pct,
+                        }
+        except Exception:
+            pass
+        return None
+
+    async def _fetch_okx_1h_oi_delta(self, session: aiohttp.ClientSession, coin: str):
+        """OKX 1H Futures Open Interest Delta % (new money entering vs positions closing)."""
+        try:
+            url = f"{OKX_API_URL}/rubik/stat/contracts/open-interest-volume"
+            params = {"ccy": coin, "period": "1H"}
+            async with session.get(url, params=params, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    rows = data.get("data", [])
+                    if len(rows) >= 2:
+                        # OKX schema: [ts, oi, vol] (newest first)
+                        cur_oi = float(rows[0][1])
+                        prev_oi = float(rows[1][1])
+                        if prev_oi > 0:
+                            return round(((cur_oi - prev_oi) / prev_oi) * 100.0, 2)
+        except Exception:
+            pass
+        return None
+
+    async def _fetch_top_trader_long_pct_1h(self, session: aiohttp.ClientSession, coin: str):
+        """OKX 1H Futures Pro Accounts Long/Short Ratio."""
         try:
             url = f"{OKX_API_URL}/rubik/stat/contracts/long-short-account-ratio"
-            params = {"ccy": coin, "period": "5m"}
+            params = {"ccy": coin, "period": "1H"}
             async with session.get(url, params=params, timeout=8) as resp:
                 if resp.status == 200:
                     data = await resp.json()
@@ -367,7 +406,7 @@ class MarketDataFeed:
                             for t in rows
                         ]
         except Exception as e:
-            print(f"[OKX Trades Fallback {coin}] {e}")
+            print(f"[OKX Trades Fallback {coin}] {e}", flush=True)
 
         try:
             url = f"{GATE_API_URL}/spot/trades"
@@ -381,17 +420,20 @@ class MarketDataFeed:
                             for t in rows
                         ]
         except Exception as e:
-            print(f"[Gate Trades Fallback {coin}] {e}")
+            print(f"[Gate Trades Fallback {coin}] {e}", flush=True)
 
         return []
 
     async def _fetch_coin_whale_flow(self, session: aiohttp.ClientSession, coin: str) -> dict:
         min_usd = WHALE_ORDER_MIN_USD.get(coin, 3000.0)
-        tape, top_long_pct = await asyncio.gather(
+        tape, taker_1h, oi_1h_delta, top_long_1h = await asyncio.gather(
             self._fetch_recent_trades_tape(session, coin),
-            self._fetch_top_trader_long_pct(session, coin),
+            self._fetch_okx_1h_taker_volume(session, coin),
+            self._fetch_okx_1h_oi_delta(session, coin),
+            self._fetch_top_trader_long_pct_1h(session, coin),
         )
 
+        # 1. Short-Term Live Spot Whale Tape
         big_buy, big_sell, big_count = 0.0, 0.0, 0
         tot_buy, tot_sell = 0.0, 0.0
 
@@ -413,29 +455,68 @@ class MarketDataFeed:
         else:
             long_usd, short_usd, count = tot_buy, tot_sell, len(tape)
 
-        total = long_usd + short_usd
-        flow_ratio = (long_usd / total) if total > 0 else 0.5
-
-        if total == 0:
-            net_bias = "NEUTRAL"
-        elif flow_ratio >= 0.55:
-            net_bias = "BULLISH"
-        elif flow_ratio <= 0.45:
-            net_bias = "BEARISH"
+        total_tape = long_usd + short_usd
+        tape_ratio = (long_usd / total_tape) if total_tape > 0 else 0.5
+        if total_tape == 0:
+            tape_bias = "NEUTRAL"
+        elif tape_ratio >= 0.55:
+            tape_bias = "BULLISH"
+        elif tape_ratio <= 0.45:
+            tape_bias = "BEARISH"
         else:
-            net_bias = "NEUTRAL"
+            tape_bias = "NEUTRAL"
+
+        # 2. 1H Synced Futures Taker Bias (Primary for 1H/4H Swing)
+        taker_1h_buy = 0.0
+        taker_1h_sell = 0.0
+        taker_1h_buy_pct = None
+        taker_1h_bias = "UNAVAILABLE"
+
+        if taker_1h:
+            taker_1h_buy = taker_1h["buy_1h"]
+            taker_1h_sell = taker_1h["sell_1h"]
+            taker_1h_buy_pct = taker_1h["buy_1h_pct"]
+            if taker_1h_buy_pct >= 53.0:
+                taker_1h_bias = "BULLISH"
+            elif taker_1h_buy_pct <= 47.0:
+                taker_1h_bias = "BEARISH"
+            else:
+                taker_1h_bias = "NEUTRAL"
+
+        # Combined Swing Net Bias: 1H Futures Taker takes priority; Live Tape confirms or acts as fallback
+        if taker_1h_bias in ("BULLISH", "BEARISH"):
+            if tape_bias == taker_1h_bias:
+                net_bias = taker_1h_bias
+            elif tape_bias == "NEUTRAL":
+                net_bias = taker_1h_bias
+            else:
+                # 1H Taker vs live tape conflicting -> stay cautious NEUTRAL unless 1H is extreme (>=57% / <=43%)
+                if taker_1h_buy_pct is not None and taker_1h_buy_pct >= 57.0:
+                    net_bias = "BULLISH"
+                elif taker_1h_buy_pct is not None and taker_1h_buy_pct <= 43.0:
+                    net_bias = "BEARISH"
+                else:
+                    net_bias = "NEUTRAL"
+        else:
+            net_bias = tape_bias
 
         return {
             "long_usd": round(long_usd, 0),
             "short_usd": round(short_usd, 0),
             "whale_count": count,
-            "top_trader_long_pct": top_long_pct,
+            "tape_bias": tape_bias,
+            "taker_1h_buy": taker_1h_buy,
+            "taker_1h_sell": taker_1h_sell,
+            "taker_1h_buy_pct": taker_1h_buy_pct,
+            "taker_1h_bias": taker_1h_bias,
+            "oi_1h_delta_pct": oi_1h_delta,
+            "top_trader_long_pct": top_long_1h,
             "net_bias": net_bias,
         }
 
     async def fetch_whale_bias(self, session: aiohttp.ClientSession) -> dict:
         now = time.time()
-        if self.whale_bias_cache and (now - self.last_whale_bias_fetch) < 45:
+        if self.whale_bias_cache and (now - self.last_whale_bias_fetch) < 60:
             return self.whale_bias_cache
 
         results = await asyncio.gather(
@@ -443,7 +524,7 @@ class MarketDataFeed:
         )
         bias = {coin: res for coin, res in zip(WATCHLIST, results)}
 
-        if any((d["long_usd"] + d["short_usd"]) > 0 for d in bias.values()):
+        if any((d["long_usd"] + d["short_usd"] + d["taker_1h_buy"] + d["taker_1h_sell"]) > 0 for d in bias.values()):
             self.whale_bias_cache = bias
             self.last_whale_bias_fetch = now
 

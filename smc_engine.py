@@ -1,12 +1,12 @@
 """
-Tradeswim v4 — Zero-Lookahead Smart Money Concepts (SMC) Swing Engine
-100% Pure Python (zero numpy/pandas needed on Render).
+Tradeswim v4.5 — Zero-Lookahead Smart Money Concepts (SMC) Swing Engine
+100% Pure Python + Momentum Exhaustion / Spike Guard.
 Matches our 9.3-year proven Numba SMC Swing v2 backtest logic:
-  - BTC: V2-3/V2-4/V2-5 (4H->1H OB + 15m CHoCH + 50% OTE Limit + 0.6x ATR(1H) SL)
-  - ETH: V2-8 (4H->1H High POI 3+ Direct OB Edge Limit + 0.6x ATR(1H) SL)
+  - BTC (Primary 100% Focus): V2-3/V2-4/V2-5 (4H->1H OB + 15m CHoCH + 50% OTE Limit + 0.6x ATR(1H) SL)
+  - ETH (Sleep Mode Ready):   V2-8 (4H->1H High POI 3+ Direct OB Edge Limit + 0.6x ATR(1H) SL)
 """
 import time
-from config import COIN_SMC_CONFIG
+from config import COIN_SMC_CONFIG, MOMENTUM_15M_SPIKE_ATR, MOMENTUM_1H_SURGE_ATR
 
 
 def _atr_series(candles: list, period: int = 14) -> list:
@@ -27,11 +27,55 @@ def _atr_series(candles: list, period: int = 14) -> list:
     return out
 
 
+def check_momentum_guard(closed_15m: list, closed_1h: list, target_dir: int) -> tuple:
+    """
+    Upgrade 2 — Momentum Exhaustion / Spike Guard.
+    Blocks arming/filling a trade right into a runaway opposing pump/dump where FVGs & sweeps fail.
+    Returns (is_clear: bool, reason: str).
+    """
+    if target_dir == 0 or len(closed_15m) < 20 or len(closed_1h) < 20:
+        return True, "CLEAR"
+
+    atr15 = _atr_series(closed_15m, 14)[-1]
+    atr1h = _atr_series(closed_1h, 14)[-1]
+
+    # 1. Latest closed 15m opposing spike check (strong impulse candle against our setup side)
+    last15 = closed_15m[-1]
+    body15 = last15["c"] - last15["o"]
+    rng15 = max(last15["h"] - last15["l"], 1e-9)
+
+    if target_dir == -1 and body15 > 0 and atr15 > 0:
+        # Trying to SHORT, but latest 15m candle is a violent green pump with tiny upper wick
+        upper_wick_ratio = (last15["h"] - last15["c"]) / rng15
+        if body15 >= MOMENTUM_15M_SPIKE_ATR * atr15 and upper_wick_ratio < 0.25:
+            return False, f"BLOCKED_15M_PUMP_SPIKE ({body15/atr15:.1f}x ATR)"
+
+    if target_dir == 1 and body15 < 0 and atr15 > 0:
+        # Trying to LONG, but latest 15m candle is a violent red dump with tiny lower wick
+        lower_wick_ratio = (last15["c"] - last15["l"]) / rng15
+        if (-body15) >= MOMENTUM_15M_SPIKE_ATR * atr15 and lower_wick_ratio < 0.25:
+            return False, f"BLOCKED_15M_DUMP_SPIKE ({(-body15)/atr15:.1f}x ATR)"
+
+    # 2. Latest closed 1H marubozu surge check (runaway 1H momentum against our setup)
+    last1h = closed_1h[-1]
+    body1h = last1h["c"] - last1h["o"]
+    rng1h = max(last1h["h"] - last1h["l"], 1e-9)
+
+    if target_dir == -1 and body1h > 0 and atr1h > 0:
+        upper_wick_1h = (last1h["h"] - last1h["c"]) / rng1h
+        if body1h >= MOMENTUM_1H_SURGE_ATR * atr1h and upper_wick_1h < 0.22:
+            return False, f"BLOCKED_1H_BULL_SURGE ({body1h/atr1h:.1f}x ATR)"
+
+    if target_dir == 1 and body1h < 0 and atr1h > 0:
+        lower_wick_1h = (last1h["c"] - last1h["l"]) / rng1h
+        if (-body1h) >= MOMENTUM_1H_SURGE_ATR * atr1h and lower_wick_1h < 0.22:
+            return False, f"BLOCKED_1H_BEAR_SURGE ({(-body1h)/atr1h:.1f}x ATR)"
+
+    return True, "CLEAR"
+
+
 def detect_active_obs(candles: list, tf_label: str, swing_k: int = 3, max_age: int = 80) -> list:
-    """
-    Strictly causal (closed-candle) Valid Order Block + POI Score (1..4) detector.
-    Returns active unmitigated OBs sorted newest first.
-    """
+    """Strictly causal (closed-candle) Valid Order Block + POI Score (1..4) detector."""
     n = len(candles)
     if n < swing_k * 2 + 10:
         return []
@@ -46,7 +90,6 @@ def detect_active_obs(candles: list, tf_label: str, swing_k: int = 3, max_age: i
     start_idx = max(swing_k * 2 + 2, n - max_age - 30)
 
     for j in range(swing_k * 2 + 2, n):
-        # 1. Causal swing pivot confirmed at j (pivot was at p = j - swing_k)
         p = j - swing_k
         ph = candles[p]["h"]
         pl = candles[p]["l"]
@@ -69,7 +112,6 @@ def detect_active_obs(candles: list, tf_label: str, swing_k: int = 3, max_age: i
         if j < start_idx:
             continue
 
-        # 2. Invalidate broken or expired existing OBs using closed bar j
         cj = candles[j]["c"]
         kept = []
         for ob in active:
@@ -98,7 +140,6 @@ def detect_active_obs(candles: list, tf_label: str, swing_k: int = 3, max_age: i
 
         eq_50 = 0.5 * (last_sh + last_sl) if (sh_valid and sl_valid and last_sh > last_sl) else cj
 
-        # 3. Valid Bullish OB
         if bull_bos or (bull_fvg and body > 1.3 * a):
             found = -1
             for b in range(j - 1, max(0, j - 9), -1):
@@ -136,7 +177,6 @@ def detect_active_obs(candles: list, tf_label: str, swing_k: int = 3, max_age: i
                         }
                     )
 
-        # 4. Valid Bearish OB
         elif bear_bos or (bear_fvg and (-body) > 1.3 * a):
             found = -1
             for b in range(j - 1, max(0, j - 9), -1):
@@ -181,11 +221,9 @@ def detect_active_obs(candles: list, tf_label: str, swing_k: int = 3, max_age: i
 
 
 def _build_refined_ob_pool(closed_4h: list, closed_1h: list, current_price: float) -> list:
-    """Marks 4H Macro OBs first, then refines with 1H OBs (never below 15m)."""
     obs_4h = detect_active_obs(closed_4h, "4H", swing_k=3, max_age=80)
     obs_1h = detect_active_obs(closed_1h, "1H", swing_k=3, max_age=160)
 
-    # Top-down refinement bonus: 1H OB inside a same-direction 4H OB gets +1 POI
     for ob1 in obs_1h:
         for ob4 in obs_4h:
             if ob1["dir"] == ob4["dir"]:
@@ -195,7 +233,6 @@ def _build_refined_ob_pool(closed_4h: list, closed_1h: list, current_price: floa
                     ob1["tf"] = "4H→1H"
                     break
 
-    # Final price sanity filter using latest 1H close
     pool = []
     for ob in obs_1h + obs_4h:
         if ob["dir"] == 1 and current_price < ob["low"] * 0.992:
@@ -204,7 +241,6 @@ def _build_refined_ob_pool(closed_4h: list, closed_1h: list, current_price: floa
             continue
         pool.append(ob)
 
-    # Sort: refined/higher POI first, then closer to current price
     pool.sort(
         key=lambda x: (
             1 if x["refined"] else 0,
@@ -224,12 +260,6 @@ def _detect_ltf_choch_setup(
     atr_1h: float,
     cfg: dict,
 ):
-    """
-    BTC V2-3 / V2-4 / V2-5 Engine:
-    Checks if a valid 4H->1H OB was tapped in recent 15m candles, tracks SL Hunting,
-    and triggers ONLY when a confirmed 15m CHoCH closes on the last 1-2 closed bars.
-    Arms a 50% OTE Retest Limit Order with 0.6x ATR(1H) SL buffer.
-    """
     n = len(closed_15m)
     if n < 30:
         return None, False
@@ -238,7 +268,6 @@ def _detect_ltf_choch_setup(
     sl_mult = cfg["sl_atr_mult"]
     k = 2
 
-    # Precompute causal 15m swing highs & lows at every bar
     sh_at = [0.0] * n
     sl_at = [0.0] * n
     liq_highs = []
@@ -278,7 +307,6 @@ def _detect_ltf_choch_setup(
     for ob in eligible_obs:
         ob_l, ob_h = ob["low"], ob["high"]
 
-        # Find earliest tap inside [look_start .. n-2]
         tap_idx = -1
         for i in range(look_start, n - 1):
             c = closed_15m[i]
@@ -294,14 +322,12 @@ def _detect_ltf_choch_setup(
         if tap_idx == -1:
             continue
 
-        # Walk forward from tap_idx to check invalidation, SL Hunt, and 15m CHoCH
         sweep_ext = closed_15m[tap_idx]["l"] if target_dir == 1 else closed_15m[tap_idx]["h"]
         sl_hunt = False
         choch_lvl = 0.0
         invalidated = False
         choch_idx = -1
 
-        # Check resting liquidity sweep at tap
         if target_dir == 1:
             if closed_15m[tap_idx]["l"] < ob_l and closed_15m[tap_idx]["c"] >= ob_l:
                 sl_hunt = True
@@ -353,7 +379,6 @@ def _detect_ltf_choch_setup(
         if sl_hunt:
             any_sl_hunt = True
 
-        # Only trigger if CHoCH confirmed freshly on the last 2 closed 15m candles
         if invalidated or choch_idx < n - 2:
             continue
 
@@ -412,11 +437,6 @@ def _detect_direct_ob_setup(
     atr_1h: float,
     cfg: dict,
 ):
-    """
-    ETH V2-8 Engine:
-    Selects the best unmitigated High-POI (3+) 4H->1H OB sitting outside current price
-    and arms a Direct OB Edge Maker Limit Order with 0.6x ATR(1H) SL + No-BE Wide Trail.
-    """
     min_poi = cfg["min_poi"]
     sl_mult = cfg["sl_atr_mult"]
     max_dist_pct = cfg["max_ob_dist_pct"]
@@ -450,7 +470,6 @@ def _detect_direct_ob_setup(
     if not candidates:
         return None
 
-    # Pick highest POI (and closest if tied)
     candidates.sort(key=lambda x: (-x[1]["poi"], x[0]))
     dist_pct, ob, limit_px, sl_px, sl_pct = candidates[0]
 
@@ -493,10 +512,7 @@ def analyze_smc(
     candles_15m: list,
     quant: dict,
 ) -> dict:
-    """
-    Master Tradeswim v4 SMC Analyzer.
-    Strictly evaluates closed 4H, 1H, 15m candles (zero look-ahead).
-    """
+    """Master Tradeswim v4.5 SMC Analyzer with Momentum Exhaustion / Spike Guard."""
     cfg = COIN_SMC_CONFIG.get(coin, COIN_SMC_CONFIG["BTC"])
     closed_4h = candles_4h[:-1] if len(candles_4h) > 40 else candles_4h
     closed_1h = candles_1h[:-1] if len(candles_1h) > 60 else candles_1h
@@ -523,11 +539,13 @@ def analyze_smc(
             key=lambda x: abs(0.5 * (x["low"] + x["high"]) - live_price),
         )
 
+    # Upgrade 2: Momentum Spike Guard Check
+    mom_clear, mom_status = check_momentum_guard(closed_15m, closed_1h, target_dir)
+
     setup = None
     sl_hunt_seen = False
 
-    # Only generate actionable SMC setups when Proven Dual EMA (1H + 4H) is aligned
-    if target_dir != 0:
+    if target_dir != 0 and mom_clear:
         if cfg["entry_mode"] == "CHOCH_LIMIT":
             setup, sl_hunt_seen = _detect_ltf_choch_setup(
                 coin, target_dir, pool, closed_15m, atr_1h, cfg
@@ -537,7 +555,9 @@ def analyze_smc(
                 coin, target_dir, pool, live_price, atr_1h, cfg
             )
 
-    if setup:
+    if not mom_clear:
+        status_txt = f"🛡 SHIELD ACTIVE: {mom_status}"
+    elif setup:
         status_txt = f"ARM READY: {setup['trigger_label']}"
     elif target_dir == 0:
         status_txt = "WAIT (1H & 4H Proven EMAs Mixed)"
@@ -553,7 +573,9 @@ def analyze_smc(
         "exit_mode": cfg["exit_mode"],
         "min_poi": cfg["min_poi"],
         "aligned_dir": target_dir,
-        "active_obs": pool[:4],          # Top 4 OBs for HD chart plotting
+        "momentum_clear": mom_clear,
+        "momentum_status": mom_status,
+        "active_obs": pool[:4],
         "aligned_ob_count": len(aligned_obs),
         "nearest_ob": nearest_ob,
         "sl_hunt_seen": sl_hunt_seen,

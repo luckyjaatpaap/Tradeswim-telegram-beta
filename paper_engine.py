@@ -4,6 +4,7 @@ import time
 import aiohttp
 from datetime import datetime, timezone
 from config import (
+    ETH_DEFAULT_ENABLED,
     STARTING_CAPITAL,
     BASE_RISK_PCT,
     HIGH_CONV_RISK_PCT,
@@ -32,6 +33,7 @@ class PaperTradingEngine:
             "consecutive_losses": 0,
             "freeze_until": 0,
             "total_fees_paid": 0.0,
+            "eth_enabled": ETH_DEFAULT_ENABLED,
             "open_trades": [],
             "pending_orders": [],
             "used_setup_keys": [],
@@ -54,11 +56,21 @@ class PaperTradingEngine:
         return headers
 
     def _ensure_schema(self):
+        self.state.setdefault("eth_enabled", ETH_DEFAULT_ENABLED)
         self.state.setdefault("pending_orders", [])
         self.state.setdefault("used_setup_keys", [])
         self.state.setdefault("open_trades", [])
         self.state.setdefault("closed_trades", [])
         self.state.setdefault("lessons", [])
+
+    def is_eth_enabled(self) -> bool:
+        return bool(self.state.get("eth_enabled", ETH_DEFAULT_ENABLED))
+
+    def has_active_coin(self, coin: str) -> bool:
+        for item in self.state.get("open_trades", []) + self.state.get("pending_orders", []):
+            if item.get("coin") == coin:
+                return True
+        return False
 
     async def load(self, session: aiohttp.ClientSession):
         base_url = self._sb_base_url()
@@ -162,6 +174,9 @@ class PaperTradingEngine:
 
     def can_open_trade(self, coin: str, side: str = None) -> tuple:
         self._roll_day_if_needed()
+        if coin == "ETH" and not self.is_eth_enabled():
+            return False, "ETH Sleep Mode par hai (Sirf BTC active)"
+
         now = time.time()
         if now < self.state["freeze_until"]:
             mins = int((self.state["freeze_until"] - now) / 60)
@@ -187,7 +202,7 @@ class PaperTradingEngine:
         return True, "OK"
 
     def arm_limit_order(self, setup: dict, ai_review: dict) -> dict:
-        """Arms a Zero-Slippage Maker Limit Order from the SMC Engine (saved in Supabase)."""
+        """Arms a Zero-Slippage Maker Limit Order (Base 1.0% / A+ 1.5% risk)."""
         now = time.time()
         score = int(ai_review.get("score", 80))
         is_a_plus = bool(setup.get("is_a_plus")) or (score >= 85)
@@ -260,7 +275,7 @@ class PaperTradingEngine:
             "entry": round(fill_price, 6),
             "stop_loss": round(sl, 6),
             "initial_sl": round(sl, 6),
-            "tp1": tp_2r,                # Exact 2.0R Runner Milestone (No fixed 3R cap!)
+            "tp1": tp_2r,
             "tp2": 0.0,
             "tp3": 0.0,
             "notional": round(notional, 2),
@@ -279,11 +294,18 @@ class PaperTradingEngine:
         self.state["open_trades"].append(trade)
         return trade
 
-    def check_pending_orders(self, prices: dict, ema_1h_trends: dict, ema_4h_trends: dict) -> list:
-        """Monitors armed SMC Limit Orders every 30s for Maker Fills, Expiry, Runaway, or EMA Flip."""
+    def check_pending_orders(
+        self,
+        prices: dict,
+        ema_1h_trends: dict,
+        ema_4h_trends: dict,
+        momentum_info: dict = None,
+    ) -> list:
+        """Monitors armed SMC Limit Orders every 30s for Fills, Expiry, Runaway, EMA Flip, or Momentum Spike."""
         events = []
         still_pending = []
         now = time.time()
+        momentum_info = momentum_info or {}
 
         for o in self.state.get("pending_orders", []):
             coin = o["coin"]
@@ -301,26 +323,37 @@ class PaperTradingEngine:
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Limit Order Time Expired"})
                 continue
 
-            # 2. Dual EMA Trend Flip Cancellation
+            # 2. Momentum Spike Guard Cancellation (Prevents getting run over by violent opposing candle)
+            m_tuple = momentum_info.get(coin)
+            if m_tuple and not m_tuple[0]:
+                events.append(
+                    {
+                        "type": "LIMIT_CANCELLED",
+                        "order": o,
+                        "reason": f"Momentum Spike Shield ({m_tuple[1]})",
+                    }
+                )
+                continue
+
+            # 3. Dual EMA Trend Flip Cancellation
             if (is_long and (e1 == "BEAR" or e4 == "BEAR")) or ((not is_long) and (e1 == "BULL" or e4 == "BULL")):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Proven EMA Trend Flipped"})
                 continue
 
-            # 3. Structural SL Broken Before Fill -> Setup Invalidated
+            # 4. Structural SL Broken Before Fill -> Setup Invalidated
             if (is_long and px <= o["stop_loss"]) or ((not is_long) and px >= o["stop_loss"]):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "OB Invalidated (Price broke SL zone)"})
                 continue
 
-            # 4. Ran Away Without Retest (> 2.5R / 3R)
+            # 5. Ran Away Without Retest
             cancel_px = float(o.get("cancel_price", 0))
             if cancel_px > 0 and ((is_long and px >= cancel_px) or ((not is_long) and px <= cancel_px)):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Price Ran Away Without Retest"})
                 continue
 
-            # 5. Maker Limit Fill Check!
+            # 6. Maker Limit Fill Check
             touched = (is_long and px <= o["limit_price"]) or ((not is_long) and px >= o["limit_price"])
             if touched:
-                # Realistic fill at limit_price (Maker 0.02%, 0% slippage)
                 trade = self._fill_limit_order(o, float(o["limit_price"]), is_maker=True)
                 events.append({"type": "LIMIT_FILLED", "order": o, "trade": trade})
                 continue
@@ -362,7 +395,6 @@ class PaperTradingEngine:
         return net_pnl
 
     def compute_live_positions(self, prices: dict) -> dict:
-        """Real-time floating PnL, ROI, Runner status + Armed SMC Limit Orders."""
         detailed = []
         total_floating = 0.0
         total_net_open = 0.0
@@ -435,7 +467,6 @@ class PaperTradingEngine:
                 }
             )
 
-        # Pending SMC Limit Orders summary
         pending_view = []
         now = time.time()
         for o in self.state.get("pending_orders", []):
@@ -469,9 +500,9 @@ class PaperTradingEngine:
 
     def update_positions(self, prices: dict, atrs: dict, ema_trends: dict = None) -> list:
         """
-        Tradeswim v4 No-3R-Cap Proven Runner Exit Engine:
+        Manages ALL open trades (including any existing ETH trade while ETH is in Sleep Mode):
         - BTC (RUNNER_BE): At 2.0R -> 30% Maker book + Breakeven SL + 2.5x ATR(1H) Trail
-        - ETH (NO_BE_WIDE_TRAIL): No early BE! At 2.0R -> Arm 3.0x ATR(1H) Wide Trail on 100%
+        - ETH (NO_BE_WIDE_TRAIL): No early BE -> At 2.0R arm 3.0x ATR(1H) Wide Trail on 100%
         - Both: Reverse Proven 1H EMA Flip Auto-Exit
         """
         events = []
@@ -491,7 +522,6 @@ class PaperTradingEngine:
             trail_mult = float(t.get("trail_atr_mult", 3.0 if exit_mode == "NO_BE_WIDE_TRAIL" else 2.5))
             closed = False
 
-            # 1. Check Stop-Loss / Trailing SL
             sl_hit = (px <= t["stop_loss"]) if is_long else (px >= t["stop_loss"])
             if sl_hit:
                 pnl = self._book_portion(t, t["remaining_pct"], t["stop_loss"], is_maker=False)
@@ -499,7 +529,6 @@ class PaperTradingEngine:
                 reason = "Trailing/Breakeven SL Hit" if (t.get("trail_armed") or t.get("tp1_hit")) else "Structural Stop-Loss Hit"
                 events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
 
-            # 2. Check Reverse Proven 1H EMA Trend Flip Exit
             elif (
                 (is_long and ema_trends.get(coin) == "BEAR")
                 or ((not is_long) and ema_trends.get(coin) == "BULL")
@@ -510,7 +539,6 @@ class PaperTradingEngine:
                 events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
 
             else:
-                # 3. 2.0R Runner Milestone Check
                 tp_2r = float(t.get("tp1", 0.0))
                 hit_2r = tp_2r > 0 and ((px >= tp_2r) if is_long else (px <= tp_2r))
 
@@ -518,7 +546,6 @@ class PaperTradingEngine:
                     t["tp1_hit"] = True
                     t["trail_armed"] = True
                     if exit_mode == "NO_BE_WIDE_TRAIL":
-                        # ETH V2-8: No early partial, no tight breakeven -> arm wide 3.0x ATR trail
                         events.append(
                             {
                                 "type": "MILESTONE",
@@ -528,7 +555,6 @@ class PaperTradingEngine:
                             }
                         )
                     else:
-                        # BTC V2-3/V2-4: Book 30% at Maker fee + Move SL to Breakeven + Arm 2.5x ATR trail
                         pnl = self._book_portion(t, 0.30, tp_2r, is_maker=True)
                         be_buf = t["entry"] * 0.0015
                         be_sl = round(t["entry"] + be_buf if is_long else t["entry"] - be_buf, 6)
@@ -543,7 +569,6 @@ class PaperTradingEngine:
                             }
                         )
 
-                # 4. Wide ATR(1H) Trailing Runner (No 3R Cap!)
                 if t.get("trail_armed") or t.get("tp1_hit"):
                     if is_long:
                         trail = round(px - trail_mult * atr, 6)

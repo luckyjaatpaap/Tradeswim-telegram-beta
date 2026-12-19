@@ -1,6 +1,6 @@
 """
-Tradeswim v6.2 — Shared Quantitative Models, Closed-Candle Guards,
-Common MTF Trend/Regime Filter, Standardized Setup Schema,
+Tradeswim v6.3 — Shared Quantitative Models, Closed-Candle Guards,
+C2 Common MTF Trend/Regime Filter, Standardized Setup Schema,
 and Non-Double-Counting Confluence & Deduplication Evaluator.
 100% Pure Python (zero numpy/pandas required on Render).
 """
@@ -9,6 +9,7 @@ import time
 from config import (
     COIN_EMA_CONFIG,
     COMMON_FILTER_CONFIG,
+    AMD_CONFLUENCE_ONLY,
     MIN_SL_DIST_PCT,
     MAX_SL_DIST_PCT,
     TP1_R_MULTIPLE,
@@ -39,9 +40,8 @@ def get_closed_candles(candles: list, tf: str, now_ms: int = None) -> list:
     tf_ms = TF_MS.get(tf.lower(), 60_000)
     if now_ms is None:
         now_ms = int(time.time() * 1000)
-    cutoff = now_ms - 1000  # 1-second exchange close buffer
-    closed = [c for c in candles if int(c["t"]) + tf_ms <= cutoff]
-    return closed
+    cutoff = now_ms - 1000
+    return [c for c in candles if int(c["t"]) + tf_ms <= cutoff]
 
 
 def validate_data_freshness(
@@ -49,10 +49,7 @@ def validate_data_freshness(
     spread_info: dict = None,
     now_ms: int = None,
 ) -> dict:
-    """
-    Checks that all required timeframes have enough closed bars and fresh timestamps,
-    and that spread/price data is consistent and non-stale.
-    """
+    """Checks closed-bar counts, timestamp freshness, and cross-TF price consistency."""
     if now_ms is None:
         now_ms = int(time.time() * 1000)
 
@@ -70,12 +67,10 @@ def validate_data_freshness(
             continue
         last_close_ts = int(closed[-1]["t"]) + TF_MS[tf]
         lag_ms = now_ms - last_close_ts
-        # Allow up to 1 full candle period + max_stale_ms since the previous bar closed
         allowed_lag = TF_MS[tf] + max_stale_ms
         if lag_ms > allowed_lag:
             issues.append(f"{tf}_STALE ({int(lag_ms / 1000)}s lag)")
 
-    # Cross-timeframe price sanity check (latest 1m close vs 5m/15m close)
     if closed_map.get("1m") and closed_map.get("15m"):
         p1 = float(closed_map["1m"][-1]["c"])
         p15 = float(closed_map["15m"][-1]["c"])
@@ -230,7 +225,7 @@ def find_causal_swings(candles: list, k: int = 3) -> tuple:
 
 
 # =====================================================================
-# 3. COMMON TREND, REGIME, VOLATILITY, SPREAD & SPIKE EVALUATOR
+# 3. COMMON TREND, REGIME, VOLATILITY, SPREAD & SPIKE EVALUATOR (C2)
 # =====================================================================
 
 def evaluate_common_trend_and_regime(
@@ -241,13 +236,14 @@ def evaluate_common_trend_and_regime(
     coin: str = "BTC",
 ) -> dict:
     """
-    Evaluates all shared trend & safety filters using strictly CLOSED candles:
-      - 1H EMA 42/419 & 4H EMA 11/102 alignment
-      - 1H Close above/below EMA 42
-      - EMA 42 slope over 3 closed 1H candles
-      - EMA separation / squeeze filter
-      - ATR-normalized volatility regime
-      - Spread guard & 15m/1H opposing spike guard
+    C2 Proven Common Gate using strictly CLOSED candles:
+      Hard Gates:
+        - 1H EMA (42/419) & 4H EMA (11/102) directional alignment
+        - ATR-normalized volatility regime bounds (0.20%-4.50%)
+        - Live Bid/Ask Spread Guard (<= 8 bps)
+        - Opposing 15m/1H Vertical Spike Guard
+      Advisory Context (passed to AI Council without blocking healthy TRAP/FIB pullbacks):
+        - 1H Close vs EMA 42, 3-bar EMA 42 slope, EMA separation/squeeze, ADX, RSI
     """
     cfg = COMMON_FILTER_CONFIG
     f1, s1 = COIN_EMA_CONFIG.get(coin, COIN_EMA_CONFIG["BTC"])["1h"]
@@ -275,7 +271,6 @@ def evaluate_common_trend_and_regime(
         else ("BEARISH" if (ema_1h_trend == "BEAR" and ema_4h_trend == "BEAR") else "MIXED")
     )
 
-    # EMA 42 slope over 3 closed 1H candles
     slope_bars = int(cfg["ema42_slope_bars"])
     if len(ema1h_fast_s) > slope_bars:
         prev_e42 = ema1h_fast_s[-1 - slope_bars]
@@ -283,11 +278,9 @@ def evaluate_common_trend_and_regime(
     else:
         ema42_slope_pct = 0.0
 
-    # EMA separation / squeeze filter
     ema_sep_pct = abs(e1_fast - e1_slow) / max(e1_slow, 1e-9)
     in_ema_squeeze = ema_sep_pct < float(cfg["min_ema_separation_pct"])
 
-    # ATR-normalized volatility regime
     atr_1h_series = calc_atr_series(closed_1h, 14)
     atr_1h = atr_1h_series[-1] if atr_1h_series else (last_1h_close * 0.01)
     atr_1h_pct = atr_1h / max(last_1h_close, 1e-9)
@@ -305,11 +298,9 @@ def evaluate_common_trend_and_regime(
 
     vol_ok = vol_regime in ("NORMAL", "HIGH_VOL")
 
-    # Spread guard
     spread_bps = float(spread_info.get("spread_bps", 999.0)) if (spread_info and spread_info.get("is_valid")) else 999.0
     spread_ok = spread_bps <= float(cfg["max_spread_bps"])
 
-    # Opposing spike guards (checked independently for LONG vs SHORT)
     atr_15m = calc_atr_series(closed_15m, 14)[-1] if closed_15m else (last_1h_close * 0.004)
     l15 = closed_15m[-1]
     l1h = closed_1h[-1]
@@ -327,41 +318,49 @@ def evaluate_common_trend_and_regime(
         or (b1h < 0 and (-b1h) >= cfg["spike_1h_atr_mult"] * atr_1h and (float(l1h["c"]) - float(l1h["l"])) / r1h < 0.20)
     )
 
-    # Assemble directional block reasons
     block_long = []
     block_short = []
+    advisory_notes = []
 
     if aligned_bias != "BULLISH":
         block_long.append(f"EMA_NOT_BULL ({ema_1h_trend}/{ema_4h_trend})")
-    if last_1h_close <= e1_fast:
+    if cfg.get("require_price_vs_ema42") and last_1h_close <= e1_fast:
         block_long.append("1H_CLOSE_BELOW_EMA42")
-    if ema42_slope_pct < float(cfg["min_ema42_slope_pct"]):
+    elif aligned_bias == "BULLISH" and last_1h_close <= e1_fast:
+        advisory_notes.append("PULLBACK_BELOW_EMA42")
+
+    if cfg.get("require_ema42_slope") and ema42_slope_pct < float(cfg["min_ema42_slope_pct"]):
         block_long.append(f"EMA42_SLOPE_WEAK ({ema42_slope_pct*100:+.3f}%)")
     if spike_blocks_long:
         block_long.append("OPPOSING_DUMP_SPIKE")
 
     if aligned_bias != "BEARISH":
         block_short.append(f"EMA_NOT_BEAR ({ema_1h_trend}/{ema_4h_trend})")
-    if last_1h_close >= e1_fast:
+    if cfg.get("require_price_vs_ema42") and last_1h_close >= e1_fast:
         block_short.append("1H_CLOSE_ABOVE_EMA42")
-    if ema42_slope_pct > -float(cfg["min_ema42_slope_pct"]):
+    elif aligned_bias == "BEARISH" and last_1h_close >= e1_fast:
+        advisory_notes.append("PULLBACK_ABOVE_EMA42")
+
+    if cfg.get("require_ema42_slope") and ema42_slope_pct > -float(cfg["min_ema42_slope_pct"]):
         block_short.append(f"EMA42_SLOPE_WEAK ({ema42_slope_pct*100:+.3f}%)")
     if spike_blocks_short:
         block_short.append("OPPOSING_PUMP_SPIKE")
 
+    if in_ema_squeeze:
+        advisory_notes.append(f"EMA_SQUEEZE ({ema_sep_pct*100:.2f}%)")
+
     for bl in (block_long, block_short):
-        if in_ema_squeeze:
+        if cfg.get("require_no_squeeze") and in_ema_squeeze:
             bl.append(f"EMA_SQUEEZE ({ema_sep_pct*100:.2f}%)")
         if not vol_ok:
             bl.append(f"VOL_REGIME_{vol_regime} ({atr_1h_pct*100:.2f}%)")
         if not spread_ok:
             bl.append(f"SPREAD_WIDE ({spread_bps:.1f}bps)")
 
-    # Market regime classification for journal & AI Council
-    if in_ema_squeeze or adx_1h < float(cfg["min_adx_trend"]):
-        market_regime = "SIDEWAYS_SQUEEZE"
-    elif vol_regime == "EXTREME_VOL":
+    if vol_regime in ("HIGH_VOL", "EXTREME_VOL"):
         market_regime = "HIGH_VOL_CHOP"
+    elif in_ema_squeeze or adx_1h < float(cfg["min_adx_trend"]):
+        market_regime = "SIDEWAYS_SQUEEZE"
     elif aligned_bias == "BULLISH":
         market_regime = "TRENDING_BULL"
     elif aligned_bias == "BEARISH":
@@ -383,6 +382,7 @@ def evaluate_common_trend_and_regime(
         "ema42_slope_pct": round(ema42_slope_pct * 100.0, 4),
         "ema_sep_pct": round(ema_sep_pct * 100.0, 3),
         "in_ema_squeeze": in_ema_squeeze,
+        "advisory_notes": advisory_notes,
         "atr_1h": round(atr_1h, 6),
         "atr_1h_pct": round(atr_1h_pct * 100.0, 3),
         "atr_15m": round(atr_15m, 6),
@@ -406,7 +406,6 @@ def evaluate_common_trend_and_regime(
 # =====================================================================
 
 def make_setup_id(strategy: str, coin: str, direction: str, timeframe: str, anchor_ts: int, entry_price: float) -> str:
-    """Deterministic unique setup ID so the same market event never spawns duplicate orders."""
     raw = f"{strategy}|{coin}|{direction}|{timeframe}|{anchor_ts}|{round(entry_price, 2)}"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
     return f"{strategy}_{coin}_{direction[0]}_{digest}"
@@ -430,12 +429,12 @@ def build_setup_signal(
     signal_timestamp: int,
     data_freshness: str,
     expiry_hours: float = 4.0,
-    runaway_cancel_r: float = 2.2,
+    runaway_cancel_r: float = 2.5,
     structural_valid: bool = True,
     metadata: dict = None,
 ) -> dict:
     """
-    Constructs and structurally validates the standardized Tradeswim v6.2 Setup object.
+    Constructs and structurally validates the standardized Tradeswim v6.3 Setup object.
     Rejects any stop outside the permitted 0.5%-3.5% band (never forces an invalid stop).
     """
     entry_price = round(float(entry_price), 6)
@@ -443,21 +442,19 @@ def build_setup_signal(
     r_dist = (entry_price - stop_loss) if direction == "LONG" else (stop_loss - entry_price)
     sl_dist_pct = (r_dist / max(entry_price, 1e-9)) if r_dist > 0 else 0.0
 
-    # Structural stop-loss band validation (strictly non-overridable)
     sl_band_ok = (r_dist > 0) and (MIN_SL_DIST_PCT <= sl_dist_pct <= MAX_SL_DIST_PCT)
     is_valid = bool(structural_valid) and sl_band_ok and (data_freshness == "FRESH")
 
-    tp1_15r = round(entry_price + TP1_R_MULTIPLE * r_dist, 6) if direction == "LONG" else round(entry_price - TP1_R_MULTIPLE * r_dist, 6)
+    tp1_px = round(entry_price + TP1_R_MULTIPLE * r_dist, 6) if direction == "LONG" else round(entry_price - TP1_R_MULTIPLE * r_dist, 6)
     cancel_px = round(entry_price + runaway_cancel_r * r_dist, 6) if direction == "LONG" else round(entry_price - runaway_cancel_r * r_dist, 6)
 
     norm_targets = dict(targets or {})
-    norm_targets.setdefault("tp1_15r", tp1_15r)
+    norm_targets["tp1_target"] = tp1_px
+    norm_targets["tp1_15r"] = tp1_px  # Backwards-compatible alias for chart overlay & state schema
 
-    # Event clustering key (quantized 2-hour window + 0.4% price bucket) to stop duplicate trades
     event_bucket_ts = int(anchor_ts // (2 * 3600_000))
     price_bucket = int(round(entry_price / max(entry_price * 0.004, 1.0)))
     event_key = f"{coin}_{direction}_{event_bucket_ts}_{price_bucket}"
-
     setup_id = make_setup_id(strategy, coin, direction, timeframe, anchor_ts, entry_price)
 
     return {
@@ -473,7 +470,7 @@ def build_setup_signal(
         "stop_loss": stop_loss,
         "sl_dist_pct": round(sl_dist_pct * 100.0, 3),
         "targets": norm_targets,
-        "tp_2r": tp1_15r,
+        "tp_2r": tp1_px,
         "cancel_price": cancel_px,
         "setup_score": int(setup_score),
         "max_score": int(max_score),
@@ -493,13 +490,6 @@ def build_setup_signal(
 
 
 def _classify_single(setup: dict) -> str:
-    """
-    Applies Section 10 rules strictly:
-      - Never override a failed structural condition.
-      - AMD strictly requires >= 4/5.
-      - Standard: >= 3 (SMC candidate >= 2 is held unless merged with confluence to >= 3).
-      - Strong: >= 4.
-    """
     if not setup.get("structural_valid"):
         return "REJECTED"
 
@@ -515,51 +505,59 @@ def _classify_single(setup: dict) -> str:
 
     if score >= 4:
         return "STRONG"
-    if score >= 3:
-        return "STANDARD"
-    # SMC score == 2 is kept as CANDIDATE_SMC (eligible for merging or baseline SMC)
     return "STANDARD"
 
 
-def classify_and_merge_setups(raw_setups: list) -> list:
+def classify_and_merge_setups(raw_setups: list, amd_confluence_only: bool = None) -> list:
     """
-    Evaluates each strategy independently, rejects structurally invalid or below-minimum setups,
-    and merges multiple engines firing on the same market event WITHOUT double-counting
-    identical evidence tags (sweep, BOS, FVG, rejection).
+    C2 Confluence & Deduplication Evaluator:
+      - Evaluates each strategy independently, rejecting structurally invalid setups.
+      - Priority order: SMC > TRAP > FIB > AMD.
+      - When `amd_confluence_only=True` (v6.3 default), AMD never fires standalone trades;
+        instead it boosts matching SMC/TRAP/FIB events to A+ without double-counting tags.
+      - OB-overlap FIB setups (metadata.ob_fvg_confluence=True with score >= 4) also qualify for A+.
     """
-    valid = []
+    if amd_confluence_only is None:
+        amd_confluence_only = bool(AMD_CONFLUENCE_ONLY)
+
+    primary_valid = []
+    amd_boosters = []
+
     for s in raw_setups:
         cls = _classify_single(s)
         if cls == "REJECTED":
             continue
         item = dict(s)
         item["classification"] = cls
-        valid.append(item)
+        if item["strategy"] == "AMD" and amd_confluence_only:
+            amd_boosters.append(item)
+        else:
+            primary_valid.append(item)
 
-    if not valid:
+    if not primary_valid:
         return []
 
-    # Priority order when picking primary execution reference: AMD > SMC > TRAP > FIB
-    prio = {"AMD": 4, "SMC": 3, "TRAP": 2, "FIB": 1}
-    valid.sort(key=lambda x: (x["setup_score"], prio.get(x["strategy"], 0)), reverse=True)
+    prio = {"SMC": 4, "TRAP": 3, "FIB": 2, "AMD": 1}
+    primary_valid.sort(key=lambda x: (prio.get(x["strategy"], 0), x["setup_score"]), reverse=True)
 
     merged = []
-    for cand in valid:
+    for cand in primary_valid:
         matched_parent = None
         for parent in merged:
             if parent["coin"] != cand["coin"] or parent["direction"] != cand["direction"]:
                 continue
             price_gap = abs(parent["entry_price"] - cand["entry_price"]) / max(parent["entry_price"], 1e-9)
             time_gap_ms = abs(parent["anchor_ts"] - cand["anchor_ts"])
-            # Same market event if within 0.6% price and 2 hours, or identical event_key
             if parent["event_key"] == cand["event_key"] or (price_gap <= 0.006 and time_gap_ms <= 2 * 3600_000):
                 matched_parent = parent
                 break
 
         if matched_parent is None:
+            # OB-Confluence FIB (54% WR in C3 backtest) qualifies as A+ if score >= 4
+            if cand["strategy"] == "FIB" and cand["setup_score"] >= 4 and cand.get("metadata", {}).get("ob_fvg_confluence"):
+                cand["classification"] = "A+"
             merged.append(cand)
         else:
-            # Merge into parent without double-counting overlapping evidence tags
             if cand["strategy"] not in matched_parent["merged_strategies"]:
                 matched_parent["merged_strategies"].append(cand["strategy"])
 
@@ -570,12 +568,10 @@ def classify_and_merge_setups(raw_setups: list) -> list:
             for ev in cand["supporting_evidence"]:
                 if ev not in matched_parent["supporting_evidence"]:
                     matched_parent["supporting_evidence"].append(ev)
-
             for inv in cand["invalidation_conditions"]:
                 if inv not in matched_parent["invalidation_conditions"]:
                     matched_parent["invalidation_conditions"].append(inv)
 
-            # Only upgrade to A+ if primary score >= 4 AND truly independent non-duplicate confluence exists
             has_independent_confluence = (len(matched_parent["merged_strategies"]) >= 2) and (len(new_unique_tags) >= 1)
             best_score = max(matched_parent["setup_score"], cand["setup_score"])
             matched_parent["setup_score"] = best_score
@@ -585,7 +581,26 @@ def classify_and_merge_setups(raw_setups: list) -> list:
             elif best_score >= 4 and matched_parent["classification"] != "A+":
                 matched_parent["classification"] = "STRONG"
 
-    # Sort final deduplicated setups: A+ > STRONG > STANDARD, then score
+    # Attach AMD confluence boosters to matching SMC/TRAP/FIB events (never standalone)
+    for amd in amd_boosters:
+        for parent in merged:
+            if parent["coin"] != amd["coin"] or parent["direction"] != amd["direction"]:
+                continue
+            price_gap = abs(parent["entry_price"] - amd["entry_price"]) / max(parent["entry_price"], 1e-9)
+            time_gap_ms = abs(parent["signal_timestamp"] - amd["signal_timestamp"])
+            if price_gap <= 0.008 and time_gap_ms <= 2 * 3600_000:
+                if "AMD" not in parent["merged_strategies"]:
+                    parent["merged_strategies"].append("AMD")
+                existing_tags = set(parent["evidence_tags"])
+                new_tags = [t for t in amd["evidence_tags"] if t not in existing_tags]
+                parent["evidence_tags"] = sorted(existing_tags.union(new_tags))
+                for ev in amd["supporting_evidence"]:
+                    if ev not in parent["supporting_evidence"]:
+                        parent["supporting_evidence"].append(ev)
+                if parent["setup_score"] >= 3 and len(new_tags) >= 1:
+                    parent["classification"] = "A+"
+                break
+
     cls_rank = {"A+": 3, "STRONG": 2, "STANDARD": 1}
     merged.sort(key=lambda x: (cls_rank.get(x["classification"], 0), x["setup_score"]), reverse=True)
     return merged

@@ -19,6 +19,8 @@ from config import (
     COIN_SMC_CONFIG,
     BASE_RISK_PCT,
     HIGH_CONV_RISK_PCT,
+    TRADE_LEVERAGE,
+    ENABLE_LOSS_LOCKS,
     STARTING_CAPITAL,
     TELEGRAM_BOT_TOKEN,
     ALLOWED_CHAT_IDS,
@@ -183,7 +185,7 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
             form = aiohttp.FormData()
             form.add_field("chat_id", cid)
             form.add_field("title", title)
-            form.add_field("performer", "Tradeswim v5")
+            form.add_field("performer", "Tradeswim v6")
             form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
             await session.post(url, data=form, timeout=20)
         except Exception as e:
@@ -192,9 +194,9 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
 
 async def register_bot_commands(session: aiohttp.ClientSession):
     commands = [
-        {"command": "menu", "description": "🏠 Tradeswim v5 BTC Sniper Center"},
+        {"command": "menu", "description": "🏠 Tradeswim v6 15x BTC Sniper"},
         {"command": "live", "description": "⚡ Live Trades P&L & Armed SMC Limits"},
-        {"command": "scan", "description": "📊 BTC EMA + Virgin SMC + Shield Radar"},
+        {"command": "scan", "description": "📊 BTC Virgin SMC + EMA42 Radar"},
         {"command": "wallet", "description": "💼 $1,000 Paper Wallet Scorecard"},
         {"command": "whales", "description": "🐋 1H Synced Futures & Whale Flow"},
     ]
@@ -251,8 +253,8 @@ def build_live_trades_view(live_data: dict) -> tuple:
             "⚡ <b>LIVE TRADES &amp; ARMED SMC LIMITS</b>\n"
             "━━━━━━━━━━━━━━━━━━━━\n"
             "Abhi koi active trade ya armed limit order nahi hai.\n\n"
-            "Bot har 5 minute mein <b>BTC v5 (Virgin OB + Anti-Squeeze Guard + 15m CHoCH + Honest Council)</b> "
-            "scan kar raha hai — sirf high-quality setup par hi Maker Limit arm hoga."
+            f"Bot har 5 minute mein <b>BTC v6 ({int(TRADE_LEVERAGE)}x • Virgin OB + 15m CHoCH + 1.5R Fast Lock)</b> "
+            "scan kar raha hai — zero-lock paper mode ON hai."
         )
     else:
         blocks = ["⚡ <b>LIVE TRADES &amp; ARMED SMC LIMITS</b>"]
@@ -270,9 +272,9 @@ def build_live_trades_view(live_data: dict) -> tuple:
 
             sl_note = f"{it['dist_sl_pct']:.2f}% door" if it["dist_sl_pct"] >= 0 else "SL zone par!"
             if it["next_tp_px"] > 0:
-                tp_line = f"🎯 <b>2R Runner Gate:</b> <code>{fmt_price(it['next_tp_px'])}</code> ({it['dist_tp_pct']:.2f}% baaki)\n"
+                tp_line = f"🎯 <b>{it['next_tp_lbl']}:</b> <code>{fmt_price(it['next_tp_px'])}</code> ({it['dist_tp_pct']:.2f}% baaki)\n"
             else:
-                tp_line = f"🚀 <b>Runner Mode:</b> NO-CAP ({t.get('trail_atr_mult', 2.5)}x ATR Trail + 1H EMA Flip)\n"
+                tp_line = f"🚀 <b>Runner Mode:</b> UNCAPPED ({t.get('trail_atr_mult', 2.5)}x ATR Trail + 1H EMA Flip)\n"
 
             block = (
                 f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -293,17 +295,18 @@ def build_live_trades_view(live_data: dict) -> tuple:
         for pv in pending:
             o = pv["order"]
             coin_icon = "🟠" if o["coin"] == "BTC" else "🔷"
-            a_pct = round(HIGH_CONV_RISK_PCT * 100, 1)
-            b_pct = round(BASE_RISK_PCT * 100, 1)
+            a_pct = round(HIGH_CONV_RISK_PCT * 100, 2)
+            b_pct = round(BASE_RISK_PCT * 100, 2)
             tier_tag = f"⭐ A+ ({a_pct}%)" if o.get("is_a_plus") else f"BASE ({b_pct}%)"
             hunt_tag = " • 🎯 SL HUNT" if o.get("sl_hunt") else ""
+            tp1_r = float(o.get("tp1_r", 1.5))
             block = (
                 f"━━━━━━━━━━━━━━━━━━━━\n"
-                f"🎯 <b>ARMED LIMIT — {coin_icon} {o['coin']} {o['side']}</b> [{tier_tag}{hunt_tag}]\n"
+                f"🎯 <b>ARMED LIMIT ({int(TRADE_LEVERAGE)}x) — {coin_icon} {o['coin']} {o['side']}</b> [{tier_tag}{hunt_tag}]\n"
                 f"📦 <b>Zone:</b> {o['ob_tf']} OB [{fmt_price(o['ob_low'])} – {fmt_price(o['ob_high'])}] (POI {o['poi_score']})\n"
                 f"📌 <b>Limit Price:</b> <code>{fmt_price(o['limit_price'])}</code> ({pv['dist_pct']:.2f}% door)\n"
                 f"💵 <b>Live Price:</b>  <code>{fmt_price(pv['live_price'])}</code>\n"
-                f"🛡 <b>Struct SL:</b>   <code>{fmt_price(o['stop_loss'])}</code>  |  🚀 <b>2R:</b> <code>{fmt_price(o['tp_2r'])}</code>\n"
+                f"🛡 <b>Struct SL:</b>   <code>{fmt_price(o['stop_loss'])}</code>  |  🚀 <b>{tp1_r:.1f}R:</b> <code>{fmt_price(o['tp_2r'])}</code>\n"
                 f"⏳ <b>Expires in:</b> {pv['mins_left']} min  |  Mode: <i>{o['entry_mode']}</i>"
             )
             blocks.append(block)
@@ -371,13 +374,13 @@ def main_menu_view() -> tuple:
     badge = f" ({s['open_count']} Live • {s['pending_count']} Limit)" if total_active > 0 else ""
 
     text = (
-        f"🤖 <b>TRADESWIM v5 — ANTI-SQUEEZE BTC SNIPER</b>\n"
+        f"🤖 <b>TRADESWIM v6 — {int(TRADE_LEVERAGE)}x FAST-LOCK BTC SNIPER</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💵 <b>Paper Wallet:</b> <code>${s['balance']:,.2f}</code> ({pct_sign}{s['total_pnl_pct']}%)\n"
         f"⚡ <b>Live:</b> {s['open_count']}  |  🎯 <b>Limits:</b> {s['pending_count']}  |  🏆 <b>WR:</b> {s['win_rate']}%\n"
-        f"🟠 <b>BTC:</b> 1H {btc_1h[0]}/{btc_1h[1]} • Virgin OB + Anti-Squeeze\n"
+        f"🟠 <b>BTC ({int(TRADE_LEVERAGE)}x):</b> Virgin SMC + 1H {btc_1h[0]}/{btc_1h[1]} • 40%@1.5R+BE + 60% Runner\n"
         f"🔷 <b>ETH:</b> {_eth_status_badge()}\n"
-        f"🛡 <b>Guards:</b> {lock_txt}\n"
+        f"🛡 <b>Mode:</b> {lock_txt}\n"
         f"📡 <b>Status:</b> {mode} • {cloud_txt}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"👇 Neeche kisi bhi button par tap karo:"
@@ -388,7 +391,7 @@ def main_menu_view() -> tuple:
                 {"text": f"⚡ Live Trades & Limits{badge}", "callback_data": "wallet:open"},
             ],
             [
-                {"text": "📊 BTC v5 Radar", "callback_data": "menu:radar"},
+                {"text": "📊 BTC v6 Radar", "callback_data": "menu:radar"},
                 {"text": "📈 Charts & AI Sniper", "callback_data": "menu:coins"},
             ],
             [
@@ -396,7 +399,7 @@ def main_menu_view() -> tuple:
                 {"text": "🐋 1H Whale & OI Flow", "callback_data": "menu:whales"},
             ],
             [
-                {"text": "⚙️ Controls & Locks", "callback_data": "menu:controls"},
+                {"text": "⚙️ Controls & ETH Mode", "callback_data": "menu:controls"},
                 {"text": "🔄 Refresh Home", "callback_data": "menu:home"},
             ],
         ]
@@ -407,14 +410,14 @@ def main_menu_view() -> tuple:
 def coins_menu_view() -> tuple:
     eth_lbl = "🔷 ETH / USDT (Active)" if paper.is_eth_enabled() else "🔷 ETH / USDT (😴 Sleep)"
     text = (
-        "📈 <b>PROVEN EMA + VIRGIN SMC CHARTS &amp; AI SNIPER (v5)</b>\n\n"
+        f"📈 <b>PROVEN SMC + EMA CHARTS &amp; AI SNIPER (v6 • {int(TRADE_LEVERAGE)}x)</b>\n\n"
         "Primary focus <b>BTC/USDT</b> par hai (ETH charts on-demand kabhi bhi dekh sakte ho).\n"
         "👇 Coin choose karo:"
     )
     kb = {
         "inline_keyboard": [
             [
-                {"text": "🟠 BTC / USDT (v5 Sniper)", "callback_data": "coin:BTC"},
+                {"text": f"🟠 BTC / USDT ({int(TRADE_LEVERAGE)}x Sniper)", "callback_data": "coin:BTC"},
                 {"text": eth_lbl, "callback_data": "coin:ETH"},
             ],
             [{"text": "🏠 Main Menu", "callback_data": "menu:home"}],
@@ -448,7 +451,7 @@ def single_coin_menu_view(coin: str) -> tuple:
             f"💵 <b>Price:</b> {fmt_price(q['price'])}  |  <b>RSI(1H):</b> {q['rsi_1h']}\n"
             f"📈 <b>1H EMA ({f1}/{s1}):</b> {q['ema_1h_trend']}  |  <b>4H ({f4}/{s4}):</b> {q['ema_4h_trend']}\n"
             f"🎯 <b>SMC Status:</b> {smc.get('summary_text', '-')}\n"
-            f"🛡 <b>v5 Shield:</b> {smc.get('shield_reason', 'CLEAR')}\n"
+            f"🛡 <b>v6 Guard:</b> {smc.get('shield_reason', 'CLEAR')}\n"
             f"{ob_line}"
             f"📺 <b>TV (1H):</b> {tv['rating']}  |  🐋 <b>1H Flow:</b> {flow_txt}\n"
         )
@@ -461,7 +464,7 @@ def single_coin_menu_view(coin: str) -> tuple:
         )
 
     text = (
-        f"🎯 <b>{coin}/USDT — v5 EMA + SMC HUB</b>\n"
+        f"🎯 <b>{coin}/USDT — v6 ({int(TRADE_LEVERAGE)}x) SMC HUB</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"{info}"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -499,7 +502,7 @@ def wallet_menu_view(live_data: dict = None) -> tuple:
         )
 
     text = (
-        f"💼 <b>$1,000 PAPER WALLET SCORECARD</b>\n"
+        f"💼 <b>$1,000 PAPER WALLET SCORECARD ({int(TRADE_LEVERAGE)}x)</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💵 <b>Realized Balance:</b> <code>${s['balance']:,.2f}</code>\n"
         f"{live_block}"
@@ -507,7 +510,7 @@ def wallet_menu_view(live_data: dict = None) -> tuple:
         f"🏆 <b>Win Rate:</b> {s['win_rate']}% ({s['total_trades']} closed)\n"
         f"📉 <b>Max Drawdown:</b> {s['max_dd_pct']}%\n"
         f"🧾 <b>Real Fees Paid:</b> ${s['fees_paid']:.2f}\n"
-        f"🛡 <b>Locks:</b> {paper.get_lock_summary()}\n"
+        f"🛡 <b>Mode:</b> {paper.get_lock_summary()}\n"
         f"⚡ <b>Active Trades:</b> {s['open_count']}  |  🎯 <b>Armed Limits:</b> {s['pending_count']}"
     )
     kb = {
@@ -534,20 +537,17 @@ def controls_menu_view() -> tuple:
     cloud_icon = "☁️ Connected" if paper.cloud_connected else "❌ Not Connected"
     status_safe = html.escape(str(paper.cloud_status))
     text = (
-        f"⚙️ <b>TRADESWIM v5 CONTROLS</b>\n\n"
-        f"🟠 <b>BTC Engine:</b> 🟢 100% Active (Anti-Squeeze + Virgin OB)\n"
+        f"⚙️ <b>TRADESWIM v6 CONTROLS</b>\n\n"
+        f"🟠 <b>BTC Engine:</b> 🟢 {int(TRADE_LEVERAGE)}x Fast-Lock (40%@1.5R+BE + 60% Runner)\n"
         f"🔷 <b>ETH Engine:</b> {_eth_status_badge()}\n"
-        f"🛡 <b>Safety Locks:</b> {paper.get_lock_summary()}\n"
+        f"🛡 <b>Testing Mode:</b> {paper.get_lock_summary()}\n"
         f"👥 <b>Authorized Users:</b> {len(ALLOWED_CHAT_IDS)}\n"
         f"☁️ <b>Supabase Sync:</b> {cloud_icon}\n"
         f"🧾 <b>Cloud Detail:</b> <code>{status_safe}</code>\n\n"
-        f"Yahan se locks unlock karo, ETH toggle karo, ya wallet manage karo:"
+        f"Yahan se ETH toggle karo, tunes test karo, ya wallet manage karo:"
     )
     kb = {
         "inline_keyboard": [
-            [
-                {"text": "🔓 Unlock Freeze / Loss Locks", "callback_data": "ctrl:unlock_locks"},
-            ],
             [
                 {"text": eth_toggle_lbl, "callback_data": "ctrl:toggle_eth"},
             ],
@@ -613,17 +613,19 @@ async def monitor_open_and_pending(session: aiohttp.ClientSession):
                 if ev["type"] == "LIMIT_FILLED":
                     t = ev["trade"]
                     o = ev["order"]
-                    a_pct = round(HIGH_CONV_RISK_PCT * 100, 1)
-                    b_pct = round(BASE_RISK_PCT * 100, 1)
+                    a_pct = round(HIGH_CONV_RISK_PCT * 100, 2)
+                    b_pct = round(BASE_RISK_PCT * 100, 2)
                     tier = f"⭐ A+ ({a_pct}% Risk)" if t.get("is_a_plus") else f"BASE ({b_pct}% Risk)"
                     emoji = "🚀 LONG FILLED" if t["side"] == "LONG" else "📉 SHORT FILLED"
+                    tp1_r = float(t.get("tp1_r", 1.5))
+                    pct_lbl = int(round(float(t.get("tp1_close_pct", 0.40)) * 100))
                     msg = (
-                        f"✅ <b>SMC MAKER LIMIT {emoji}: {t['coin']}/USDT</b>\n"
+                        f"✅ <b>SMC MAKER LIMIT {emoji}: {t['coin']}/USDT ({t['leverage']}x)</b>\n"
                         f"🎯 <b>Setup:</b> {t.get('trigger_label', o['entry_mode'])} ({tier})\n\n"
                         f"📍 <b>Exact Maker Fill:</b> <code>{fmt_price(t['entry'])}</code> (0.02% fee, 0% slip)\n"
                         f"🛡 <b>Structural SL:</b> <code>{fmt_price(t['stop_loss'])}</code>\n"
-                        f"🚀 <b>2R Runner Gate:</b> <code>{fmt_price(t['tp1'])}</code> (No 3R Cap!)\n"
-                        f"💼 <b>Position:</b> Margin ${t['margin']} ({t['leverage']}x) | Risk: ${t['risk_usd']}"
+                        f"🚀 <b>{tp1_r:.1f}R Fast Lock:</b> <code>{fmt_price(t['tp1'])}</code> ({pct_lbl}% Book + BE + Uncapped Runner)\n"
+                        f"💼 <b>Position:</b> Margin ${t['margin']} ({t['leverage']}x) | Notional ${t['notional']} | Risk: ${t['risk_usd']}"
                     )
                     kb = {"inline_keyboard": [[{"text": "⚡ Live P&L", "callback_data": "wallet:open"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
                     await tg_send_text(session, msg, ALLOWED_CHAT_IDS, reply_markup=kb)
@@ -667,14 +669,14 @@ async def monitor_open_and_pending(session: aiohttp.ClientSession):
                 card_png = render_pnl_card(t, paper.state["balance"], reason, pnl)
                 emoji = "🟢" if is_profit else "🔴"
                 caption = (
-                    f"{emoji} <b>{t['coin']} {t['side']} — {reason}</b>\n\n"
+                    f"{emoji} <b>{t['coin']} {t['side']} ({t['leverage']}x) — {reason}</b>\n\n"
                     f"💰 <b>Net Result:</b> {fmt_pnl(pnl)}\n"
                     f"🏦 <b>Updated $1,000 Wallet:</b> ${paper.state['balance']:,.2f}\n"
                     f"🧾 <b>Fees + Slippage:</b> -${t['fees_paid']:.2f}"
                 )
 
                 if ev.get("lock_note"):
-                    caption += f"\n\n🛡 <b>Safety Shield Activated:</b>\n{ev['lock_note']}"
+                    caption += f"\n\n🛡 <b>Safety Shield:</b>\n{ev['lock_note']}"
 
                 if ev["type"] == "CLOSED":
                     lesson = await generate_postmortem_lesson(session, t, reason)
@@ -706,7 +708,7 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
     eth_awake = paper.is_eth_enabled()
     eth_has_active = paper.has_active_coin("ETH")
 
-    lines = ["📊 <b>TRADESWIM v5 — ANTI-SQUEEZE BTC RADAR</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    lines = [f"📊 <b>TRADESWIM v6 — {int(TRADE_LEVERAGE)}x FAST-LOCK BTC RADAR</b>", "━━━━━━━━━━━━━━━━━━━━"]
 
     for coin in WATCHLIST:
         if coin == "ETH" and not eth_awake and not eth_has_active:
@@ -763,7 +765,7 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
         if coin == "ETH" and not eth_awake:
             continue
 
-        # --- AUTONOMOUS v5 SMC + ANTI-SQUEEZE LIMIT ARMING ---
+        # --- AUTONOMOUS v6 15x FAST-LOCK SMC LIMIT ARMING ---
         if can_trade_now and smc["has_setup"]:
             setup = smc["setup"]
             if paper.has_seen_setup(setup["setup_key"]):
@@ -789,7 +791,7 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                 paper.state["balance"],
                 streak_ctx=streak_ctx,
             )
-            min_score = 82 if streak_ctx["consecutive_losses"] >= 1 else 78
+            min_score = 76 if not ENABLE_LOSS_LOCKS else (82 if streak_ctx["consecutive_losses"] >= 1 else 78)
             if ai_review.get("decision") != "APPROVE" or int(ai_review.get("score", 0)) < min_score:
                 paper.mark_setup_seen(setup["setup_key"])
                 await paper.save(session)
@@ -807,26 +809,28 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                 smc_obs=smc["active_obs"],
                 setup=setup,
             )
-            dir_emoji = "🎯 BUY LIMIT ARMED" if order["side"] == "LONG" else "🎯 SELL LIMIT ARMED"
-            a_pct = round(HIGH_CONV_RISK_PCT * 100, 1)
-            b_pct = round(BASE_RISK_PCT * 100, 1)
-            tier_lbl = f"⭐ A+ SNIPER ({a_pct}% Risk)" if order["is_a_plus"] else f"BASE SAFE ({b_pct}% Risk)"
+            dir_emoji = f"🎯 BUY LIMIT ARMED ({int(TRADE_LEVERAGE)}x)" if order["side"] == "LONG" else f"🎯 SELL LIMIT ARMED ({int(TRADE_LEVERAGE)}x)"
+            a_pct = round(HIGH_CONV_RISK_PCT * 100, 2)
+            b_pct = round(BASE_RISK_PCT * 100, 2)
+            tier_lbl = f"⭐ A+ SNIPER ({a_pct}% Risk)" if order["is_a_plus"] else f"BASE VALID ({b_pct}% Risk)"
+            tp1_r = float(order.get("tp1_r", 1.5))
+            pct_lbl = int(round(float(order.get("tp1_close_pct", 0.40)) * 100))
             exit_lbl = (
                 "No Early BE • 3.0x ATR Wide Trail @ 2R"
                 if order["exit_mode"] == "NO_BE_WIDE_TRAIL"
-                else "30% Book @ 2R + BE + 2.5x ATR Runner"
+                else f"{pct_lbl}% Fast Book @ {tp1_r:.1f}R + BE + {100-pct_lbl}% Uncapped Runner"
             )
             caption = (
                 f"<b>{dir_emoji}: {coin}/USDT</b>  (Score: {order['score']}/100)\n"
                 f"🏆 <b>Tier:</b> {tier_lbl}\n"
                 f"📦 <b>Setup:</b> {order['trigger_label']}\n"
-                f"🛡 <b>v5 Shield:</b> {smc['shield_reason']} | 🐋 <b>1H Flow:</b> {flow_tag}\n\n"
+                f"🛡 <b>v6 Guard:</b> {smc['shield_reason']} | 🐋 <b>1H Flow:</b> {flow_tag}\n\n"
                 f"📌 <b>Maker Limit Entry:</b> <code>{fmt_price(order['limit_price'])}</code> (0.02% fee)\n"
                 f"🛡 <b>Structural SL (0.6x ATR1H):</b> <code>{fmt_price(order['stop_loss'])}</code> ({setup['sl_dist_pct']}%)\n"
-                f"🚀 <b>2R Runner Gate:</b> <code>{fmt_price(order['tp_2r'])}</code>\n"
+                f"🚀 <b>{tp1_r:.1f}R Fast Lock:</b> <code>{fmt_price(order['tp_2r'])}</code>\n"
                 f"⚙️ <b>Exit Engine:</b> {exit_lbl} + 1H EMA Flip\n"
                 f"⏳ <b>Auto-Expiry:</b> {setup['expiry_hours']}h\n\n"
-                f"🧠 <b>Honest Council Verdict:</b>\n{order['summary']}"
+                f"🧠 <b>Council Verdict:</b>\n{order['summary']}"
             )
             kb = {
                 "inline_keyboard": [
@@ -840,7 +844,7 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
             await tg_send_photo(session, chart_png, caption, ALLOWED_CHAT_IDS, reply_markup=kb)
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(f"🛡 Locks: {paper.get_lock_summary()}")
+    lines.append(f"🛡 Mode: {paper.get_lock_summary()}")
     lines.append(f"🕒 Updated: {datetime.now(timezone.utc).strftime('%H:%M UTC')}")
     return "\n".join(lines)
 
@@ -886,7 +890,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_show_panel(session, chat_id, msg, txt, kb)
 
     elif data == "menu:radar":
-        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>BTC v5 (Virgin OB + Anti-Squeeze + 1H Flow) scan ho raha hai...</b>")
+        panel = await tg_show_panel(session, chat_id, msg, f"🔍 <b>BTC v6 ({int(TRADE_LEVERAGE)}x Virgin SMC + EMA42) scan ho raha hai...</b>")
         target_id = panel.get("result", {}).get("message_id") or msg_id
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {
@@ -987,7 +991,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
 
     elif data.startswith("askai:"):
         coin = data.split(":")[1]
-        panel = await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI Council v5 {coin}/USDT (Anti-Squeeze + Virgin SMC) analyze kar raha hai...</b>")
+        panel = await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI Council v6 {coin}/USDT (Virgin SMC + 1H Flow) analyze kar raha hai...</b>")
         target_msg_id = panel.get("result", {}).get("message_id") or msg_id
 
         try:
@@ -1009,14 +1013,14 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
             dec = plan.get("decision", "SKIP")
             badge = "🚀 LONG" if dec == "LONG" else "📉 SHORT" if dec == "SHORT" else "⏳ WAIT / SKIP"
             txt = (
-                f"🧠 <b>AI COUNCIL v5 VERDICT — {coin}/USDT</b>\n"
+                f"🧠 <b>AI COUNCIL v6 VERDICT — {coin}/USDT</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📌 <b>Advice:</b> {badge}  (Score: {plan.get('score', 0)}/100)\n"
                 f"💵 <b>Price:</b> {fmt_price(q['price'])}  |  <b>RSI(1H):</b> {q['rsi_1h']}  |  📺 <b>TV:</b> {tv['rating']}\n"
                 f"📈 <b>1H EMA ({q['ema_fast_1h_period']}/{q['ema_slow_1h_period']}):</b> {q['ema_1h_trend']}  |  "
                 f"<b>4H ({q['ema_fast_4h_period']}/{q['ema_slow_4h_period']}):</b> {q['ema_4h_trend']}\n"
                 f"📦 <b>SMC Engine:</b> {smc['summary_text']}\n"
-                f"🛡 <b>v5 Shield:</b> {smc['shield_reason']}\n"
+                f"🛡 <b>v6 Guard:</b> {smc['shield_reason']}\n"
             )
             if dec in ("LONG", "SHORT"):
                 txt += (
@@ -1088,19 +1092,13 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
     elif data == "test:error":
         await tg_send_tune(session, "error", "Error Alert Tune", chat_id)
     elif data == "test:card":
-        sample = {"coin": "BTC", "side": "LONG", "leverage": 3, "entry": 46500.00, "last_exit_price": 47450.00, "margin": 200, "fees_paid": 0.40}
-        await tg_send_photo(session, render_pnl_card(sample, 1035.20, "Sample Profit Card", 35.20), "✅ Sample Profit Screenshot", chat_id)
+        sample = {"coin": "BTC", "side": "LONG", "leverage": 15.0, "entry": 46500.00, "last_exit_price": 47450.00, "margin": 42.0, "fees_paid": 0.25}
+        await tg_send_photo(session, render_pnl_card(sample, 1018.50, "1.5R Fast Lock Sample", 18.50), "✅ Sample 15x Profit Card", chat_id)
 
     elif data == "ctrl:test_cloud":
         await paper.save(session)
         txt, kb = controls_menu_view()
         await tg_show_panel(session, chat_id, msg, txt, kb)
-
-    elif data == "ctrl:unlock_locks":
-        paper.clear_all_locks()
-        await paper.save(session)
-        txt, kb = controls_menu_view()
-        await tg_show_panel(session, chat_id, msg, "🔓 <b>Saare Freeze &amp; Same-Side Locks reset ho gaye!</b>\n\n" + txt, kb)
 
     elif data == "ctrl:toggle_eth":
         new_state = not paper.is_eth_enabled()
@@ -1128,7 +1126,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
             session,
             chat_id,
             msg,
-            "⚠️ <b>Pakka $1,000 Paper Wallet fresh start karna hai?</b>\nSaare open trades, pending limits, locks aur purani history zero ho jayegi (AI Self-Learning lessons safe rahenge).",
+            "⚠️ <b>Pakka $1,000 Paper Wallet fresh start karna hai?</b>\nSaare open trades, pending limits aur purani history zero ho jayegi (AI Self-Learning lessons safe rahenge).",
             kb,
         )
 
@@ -1156,7 +1154,7 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
     if not _is_authorized(chat_id):
         await tg_send_text(
             session,
-            f"🔒 <b>Yeh private Tradeswim v5 Bot hai.</b>\n\n"
+            f"🔒 <b>Yeh private Tradeswim v6 Bot hai.</b>\n\n"
             f"Access ke liye apni yeh Chat ID bot owner ko bhejo:\n<code>{chat_id}</code>",
             chat_id,
         )
@@ -1183,7 +1181,7 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
         await tg_send_text(session, txt, chat_id, kb)
 
     elif cmd == "/scan":
-        loading = await tg_send_text(session, "🔍 BTC v5 (Virgin OB + Anti-Squeeze + 1H Flow) scan ho raha hai...", chat_id)
+        loading = await tg_send_text(session, f"🔍 BTC v6 ({int(TRADE_LEVERAGE)}x Virgin SMC + EMA42) scan ho raha hai...", chat_id)
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {"inline_keyboard": [[{"text": "📈 Charts & AI Sniper", "callback_data": "menu:coins"}, {"text": "🏠 Main Menu", "callback_data": "menu:home"}]]}
         await tg_send_text(session, radar_txt, chat_id, kb)
@@ -1233,7 +1231,7 @@ async def market_scanner_loop(session: aiohttp.ClientSession):
                 await run_full_scan(session, execute_trades=True)
             await monitor_open_and_pending(session)
         except Exception as e:
-            await notify_error(session, "Market Scanner / v5 SMC Engine", e)
+            await notify_error(session, "Market Scanner / v6 SMC Engine", e)
 
         tick += 1
         await asyncio.sleep(30)
@@ -1244,10 +1242,11 @@ async def health_handler(request):
     return web.json_response(
         {
             "status": "alive",
-            "version": "v5-anti-squeeze-sniper",
+            "version": "v6-15x-fast-lock-sniper",
+            "leverage": TRADE_LEVERAGE,
+            "zero_lock_paper_mode": not ENABLE_LOSS_LOCKS,
             "btc_focus": True,
             "eth_enabled": paper.is_eth_enabled(),
-            "locks": paper.get_lock_summary(),
             "cloud_sync": paper.cloud_connected,
             "cloud_status": paper.cloud_status,
             "wallet_usd": s["balance"],
@@ -1265,7 +1264,7 @@ async def start_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    print(f"[Server] Tradeswim v5 (Anti-Squeeze BTC Sniper) running on port {PORT}", flush=True)
+    print(f"[Server] Tradeswim v6 (15x Fast-Lock BTC Sniper) running on port {PORT}", flush=True)
 
     async with aiohttp.ClientSession() as session:
         await paper.load(session)
@@ -1273,7 +1272,7 @@ async def start_server():
         txt, kb = main_menu_view()
         await tg_send_text(
             session,
-            "🟢 <b>Tradeswim v5 (Anti-Squeeze + Virgin OB + Real Kill-Switch) Online!</b>\n\n" + txt,
+            f"🟢 <b>Tradeswim v6 ({int(TRADE_LEVERAGE)}x Fast-Lock + Uncapped Runner • Zero-Lock Mode) Online!</b>\n\n" + txt,
             ALLOWED_CHAT_IDS,
             reply_markup=kb,
         )

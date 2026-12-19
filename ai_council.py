@@ -2,7 +2,7 @@ import json
 import os
 import re
 import aiohttp
-from config import GEMINI_API_KEY, GROQ_API_KEY
+from config import GEMINI_API_KEY, GROQ_API_KEY, AI_MIN_APPROVAL_SCORE
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 
@@ -13,13 +13,15 @@ FALLBACK_MODELS = [
     "gemini-pro-latest",
 ]
 
+ALLOWED_DECISIONS = {"APPROVE", "REJECT", "INSUFFICIENT DATA"}
+
 _cached_working_model = None
 _discovered_models = []
 
 
 def _mask_secret(text: str) -> str:
     s = re.sub(r"key=[^&'\"\s]+", "key=***HIDDEN***", str(text))
-    s = re.sub(r"(AIza|AQ\.)[A-Za-z0-9._-]+", "***KEY***", s)
+    s = re.sub(r"(AIza|AQ\.|sk-or-|gsk_)[A-Za-z0-9._-]+", "***KEY***", s)
     return s
 
 
@@ -51,9 +53,9 @@ def _format_whale_summary(wb: dict) -> str:
     pro_1h = wb.get("top_trader_long_pct")
     return (
         f"Net={wb.get('net_bias', 'NEUTRAL')} | "
-        f"1H Futures Taker={wb.get('taker_1h_bias', 'N/A')} ({t1h_pct}% Buy) | "
+        f"1H Futures Taker={wb.get('taker_1h_bias', 'UNAVAILABLE')} ({t1h_pct}% Buy) | "
         f"1H OI Delta={oi_1h}% | 1H Pro Long={pro_1h}% | "
-        f"Live Tape={wb.get('tape_bias', 'NEUTRAL')} (Buy ${wb.get('long_usd', 0):,.0f} vs Sell ${wb.get('short_usd', 0):,.0f})"
+        f"Spot Tape={wb.get('tape_bias', 'NEUTRAL')} (Buy ${wb.get('long_usd', 0):,.0f} vs Sell ${wb.get('short_usd', 0):,.0f})"
     )
 
 
@@ -119,7 +121,7 @@ async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
             candidates.append(m)
 
     first_err = None
-    last_err = "Koi active Gemini model respond nahi kar raha"
+    last_err = "No active Gemini model responded"
 
     for model in candidates:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -131,7 +133,7 @@ async def _call_gemini(session: aiohttp.ClientSession, prompt: str) -> str:
                         _cached_working_model = model
                         return data["candidates"][0]["content"]["parts"][0]["text"]
                     body = await resp.text()
-                    err_txt = f"{model} HTTP {resp.status}: {body[:160]}"
+                    err_txt = f"{model} HTTP {resp.status}: {body[:140]}"
                     if not first_err:
                         first_err = err_txt
                     last_err = err_txt
@@ -206,90 +208,144 @@ async def ask_ai_json(session: aiohttp.ClientSession, prompt: str) -> dict:
         except Exception as e:
             errors.append(_mask_secret(e))
 
-    raise RuntimeError(" | ".join(errors) or "GEMINI_API_KEY set nahi hai")
+    raise RuntimeError(" | ".join(errors) or "AI API key not configured")
 
 
-async def review_smc_setup(
+def _normalize_decision(raw_dec: str) -> str:
+    d = str(raw_dec or "").strip().upper()
+    if d == "APPROVE":
+        return "APPROVE"
+    if d in ("INSUFFICIENT DATA", "INSUFFICIENT_DATA"):
+        return "INSUFFICIENT DATA"
+    return "REJECT"
+
+
+async def review_v62_setup(
     session: aiohttp.ClientSession,
-    quant: dict,
-    smc: dict,
+    setup: dict,
+    trend_ctx: dict,
+    whale_bias: dict,
     tv_data: dict,
+    spread_info: dict,
+    strategy_perf: dict,
     past_lessons: list,
-    balance: float,
-    streak_ctx: dict = None,
+    risk_preview: dict,
+    data_freshness: dict,
 ) -> dict:
     """
-    Tradeswim v5 Neutral & Skeptical Risk Council (No Yes-Man Bias).
-    Audits Virgin OB + 15m CHoCH + 1H Orderflow + Recent Loss Streak before approving.
+    Tradeswim v6.2 Institutional AI Council:
+      - Allowed outputs ONLY: APPROVE | REJECT | INSUFFICIENT DATA
+      - Strictly READ-ONLY on entry, SL, targets, and position size.
+      - Never fabricates missing data; fails closed to INSUFFICIENT DATA if data/API missing.
     """
-    setup = smc["setup"]
-    ob = setup["ob"]
-    streak_ctx = streak_ctx or {"consecutive_losses": 0, "same_side_losses": 0, "recent_win_rate": 0.0}
-    c_losses = int(streak_ctx.get("consecutive_losses", 0))
-    s_losses = int(streak_ctx.get("same_side_losses", 0))
-    lessons_text = "\n".join(f"- {x}" for x in past_lessons[-10:]) if past_lessons else "- Abhi koi purani galti nahi hai."
-    whale_str = _format_whale_summary(quant.get("whale_bias"))
+    # 1. Deterministic Pre-Check: Refuse stale/invalid/contradictory inputs immediately
+    if not data_freshness or not data_freshness.get("fresh"):
+        issues = ", ".join((data_freshness or {}).get("issues", ["STALE_DATA"]))
+        return {
+            "decision": "INSUFFICIENT DATA",
+            "score": 0,
+            "simple_summary": f"Data fresh/complete nahi hai ({issues}). AI Council ne entry block kar di.",
+            "risk_flags": ["STALE_OR_INCOMPLETE_DATA"],
+        }
+
+    if not setup.get("structural_valid") or not risk_preview.get("approved"):
+        return {
+            "decision": "REJECT",
+            "score": 0,
+            "simple_summary": f"Deterministic structural/risk check fail hua: {risk_preview.get('reason', 'Invalid setup')}",
+            "risk_flags": ["STRUCTURAL_OR_RISK_REJECT"],
+        }
+
+    if not spread_info or not spread_info.get("is_valid"):
+        return {
+            "decision": "INSUFFICIENT DATA",
+            "score": 0,
+            "simple_summary": "Live orderbook spread data unavailable hai — trade approve nahi kiya jayega.",
+            "risk_flags": ["MISSING_SPREAD"],
+        }
+
+    strat_name = setup["strategy"]
+    merged_str = "+".join(setup.get("merged_strategies", [strat_name]))
+    perf = (strategy_perf or {}).get(strat_name, {"trades": 0, "win_rate": 0.0, "avg_r": 0.0, "net_pnl": 0.0})
+    lessons_text = "\n".join(f"- {x}" for x in (past_lessons or [])[-10:]) or "- No prior lessons yet."
+    whale_str = _format_whale_summary(whale_bias)
+    tv_rating = (tv_data or {}).get("rating", "UNAVAILABLE")
 
     prompt = f"""
-Tum Tradeswim v5 (BTC Institutional Risk Officer) ho. Tumhara sabse bada kaam hai CAPITAL BACHANA — har setup ko haan mat bolo, sirf genuine high-probability setups hi APPROVE karo.
+Tum Tradeswim v6.2 (Multi-Strategy BTC/USDT Paper-Trading Risk Council) ho.
+Tumhara role STRICTLY READ-ONLY AUDIT hai: tum entry price, stop-loss, ya position size BADAL NAHI SAKTE.
+Sirf "APPROVE", "REJECT", ya "INSUFFICIENT DATA" return karo.
 
-PROPOSED SMC + EMA SETUP ({quant['coin']}/USDT):
-- Action: {setup['side']} via {setup['entry_mode']}
-- Trigger: {setup['trigger_label']}
-- Order Block: {ob['tf']} [{ob['low']} - {ob['high']}] | Virgin={ob.get('virgin', True)} | POI={setup['poi_score']}/5 | FVG={ob['has_fvg']} | BOS={ob['has_bos']} | Refined={ob['refined']}
-- SL Hunting Confirmed: {setup['sl_hunt']} | Limit: {setup['limit_price']} | Structural SL: {setup['stop_loss']} ({setup['sl_dist_pct']}%) | 2R Gate: {setup['tp_2r']}
-- Anti-Squeeze & Spike Shield: {smc.get('shield_reason', 'CLEAR')}
-- Live Price: {quant['price']} | 1H EMA({quant['ema_fast_1h_period']}/{quant['ema_slow_1h_period']}): {quant['ema_1h_trend']} | 4H EMA: {quant['ema_4h_trend']}
-- RSI(1h): {quant['rsi_1h']} | ADX(1h): {quant['adx_1h']}
-- Funding APR: {quant['funding_apr_pct']}% ({quant['funding_signal']}) | Snap OI Change: {quant['oi_change_pct']}%
-- 1H Synced Whale & Futures Flow: {whale_str}
-- TradingView (1H): {tv_data}
-- Current Wallet: ${balance}
+PROPOSED DETERMINISTIC SETUP (READ-ONLY LEVELS):
+- Setup ID: {setup['setup_id']}
+- Strategy Engine(s): {merged_str} | Classification: {setup['classification']} | Score: {setup['setup_score']}/{setup['max_score']}
+- Direction: {setup['direction']} | Timeframe: {setup['timeframe']}
+- Limit Entry: {setup['entry_price']} | Structural SL: {setup['stop_loss']} ({setup['sl_dist_pct']}% dist)
+- Targets: {setup['targets']}
+- Supporting Evidence: {setup['supporting_evidence']}
+- Invalidation Conditions: {setup['invalidation_conditions']}
 
-ACCOUNT HEAT & LOSS STREAK (CRITICAL):
-- Global Consecutive Losses: {c_losses}
-- Same-Side ({setup['side']}) Consecutive Losses: {s_losses}
-- Closed Win Rate: {streak_ctx.get('recent_win_rate', 0.0)}%
+MARKET REGIME & COMMON TREND FILTERS (CLOSED CANDLES):
+- Market Regime: {trend_ctx['market_regime']} | Volatility Regime: {trend_ctx['vol_regime']}
+- 1H EMA (42/419): {trend_ctx['ema_1h_trend']} | 4H EMA (11/102): {trend_ctx['ema_4h_trend']} | Aligned: {trend_ctx['aligned_bias']}
+- 1H Close: {trend_ctx['last_1h_close']} vs EMA42: {trend_ctx['ema_1h_fast']} (3-bar Slope: {trend_ctx['ema42_slope_pct']}%)
+- ATR(1H): {trend_ctx['atr_1h']} ({trend_ctx['atr_1h_pct']}%) | ADX(1H): {trend_ctx['adx_1h']} | RSI(1H): {trend_ctx['rsi_1h']}
+- Bid/Ask Spread: {spread_info['spread_bps']} bps ({spread_info['source']})
+- 1H Futures Taker & OI Flow: {whale_str}
+- TradingView 1H Rating: {tv_rating}
+- Data Freshness Status: {data_freshness['status']}
 
-SELF-LEARNING JOURNAL (PURANI GALTIYAN — REPEAT MAT KARNA):
+RISK BUDGET & HISTORICAL PERFORMANCE OF {strat_name}:
+- Planned Trade Risk: {risk_preview['risk_pct']*100:.2f}% (${risk_preview['risk_usd']:.2f}) | Daily Risk Used After Trade: {risk_preview['projected_daily_risk_pct']*100:.2f}% / 3.00%
+- Strategy Historical Stats ({strat_name}): Trades={perf.get('trades', 0)}, WR={perf.get('win_rate', 0)}%, AvgR={perf.get('avg_r', 0)}, NetPnL=${perf.get('net_pnl', 0)}
+
+LEARNING JOURNAL (DO NOT REPEAT MISTAKES):
 {lessons_text}
 
-STRICT SKEPTICAL AUDIT RULES (ZERO YES-MAN BIAS):
-1. Tumhara default bias NEUTRAL hai. Agar setup average ya choppy lag raha hai toh bina hichkichaye "SKIP" do (score 50-72).
-2. VETO ("SKIP") turant do agar:
-   - 1H Futures Taker Flow clearly setup ke against hai (>55% opposite side) ya TV(1H) rating opposite side strong hai.
-   - RSI short mein >50 aur climb kar raha ho, ya long mein <50 aur gir raha ho.
-   - ADX(1h) < 16 (dead sideways chop market jisme dono side SL hit hote hain).
-   - Yeh setup Self-Learning Journal ki kisi recent galti ko repeat kar raha hai.
-3. LOSS-STREAK STRICTNESS: Agar Global Consecutive Losses >= 1 ya Same-Side Losses >= 1 hain, toh sirf A+ textbook setup (POI >= 3 + 1H Futures Taker setup ke favor mein + clean structure) par hi APPROVE (score >= 82) do — warna "SKIP" do.
-4. Score 78-92 sirf tab do jab EMA, Virgin OB, 1H Taker Flow, aur RSI sab ek hi kahani bol rahe hon.
-5. "simple_summary" ko 2-3 chhoti, ekdum aasaan Romanized Hindi lines mein likho.
+STRICT GOVERNANCE RULES:
+1. Allowed "decision" values ONLY: "APPROVE", "REJECT", "INSUFFICIENT DATA".
+2. Return "INSUFFICIENT DATA" (score 0) if required data is contradictory or missing.
+3. Return "REJECT" (score < {AI_MIN_APPROVAL_SCORE}) if:
+   - 1H Futures Taker Flow strongly opposes setup (>57% opposite side) with opposing OI expansion.
+   - Volatility/spread/chop conditions contradict the setup or repeat a recent Learning Journal mistake.
+   - Strategy confluence is weak relative to current regime.
+4. Return "APPROVE" with score {AI_MIN_APPROVAL_SCORE}-95 ONLY when trend, structure, volatility, orderflow, and journal rules align cleanly.
+5. NEVER suggest changing entry, SL, or increasing size to recover losses.
+6. Write "simple_summary" in 2-3 clear Hinglish/English lines.
 
 Return ONLY valid JSON:
 {{
-  "decision": "APPROVE" | "SKIP",
+  "decision": "APPROVE" | "REJECT" | "INSUFFICIENT DATA",
   "score": 0-100,
-  "simple_summary": "Aasaan bhasha mein 2-3 lines honest reason"
+  "risk_flags": ["optional short tags"],
+  "simple_summary": "2-3 concise lines explaining verdict"
 }}
 """
     try:
         res = await ask_ai_json(session, prompt)
-        dec = str(res.get("decision", "SKIP")).upper()
-        score = int(res.get("score", 60) or 60)
-        summary = str(res.get("simple_summary") or setup["trigger_label"])
-        return {"decision": dec, "score": score, "simple_summary": summary}
-    except Exception as e:
-        # Safe fallback: Never auto-approve during an active loss streak when AI is unavailable
-        if c_losses == 0 and setup.get("is_a_plus"):
-            return {
-                "decision": "APPROVE",
-                "score": 82,
-                "simple_summary": f"A+ Quant SMC approved (0 loss streak). AI busy ({_mask_secret(e)[:35]}).",
-            }
+        dec = _normalize_decision(res.get("decision"))
+        score = max(0, min(100, int(res.get("score", 0) or 0)))
+        flags = res.get("risk_flags") if isinstance(res.get("risk_flags"), list) else []
+        summary = str(res.get("simple_summary") or "AI Council audit completed.")
+
+        # Enforce threshold consistency
+        if dec == "APPROVE" and score < AI_MIN_APPROVAL_SCORE:
+            dec = "REJECT"
+            flags.append("BELOW_MIN_SCORE")
+
         return {
-            "decision": "SKIP",
+            "decision": dec,
+            "score": score,
+            "risk_flags": [str(f) for f in flags[:6]],
+            "simple_summary": summary,
+        }
+    except Exception as e:
+        # Fail CLOSED: never auto-approve when AI Council cannot verify
+        return {
+            "decision": "INSUFFICIENT DATA",
             "score": 0,
-            "simple_summary": f"AI unavailable aur loss-streak/non-A+ safety ki wajah se SKIP ({_mask_secret(e)[:35]}).",
+            "risk_flags": ["AI_PROVIDER_UNAVAILABLE"],
+            "simple_summary": f"AI Council unavailable ({_mask_secret(e)[:55]}) — safety rule ke tahat trade approve nahi hua.",
         }
 
 
@@ -299,39 +355,30 @@ async def run_ai_council(
     tv_data: dict,
     past_lessons: list,
     balance: float,
-    smc: dict = None,
+    multi_summary: dict = None,
 ) -> dict:
-    """Manual 'Ask AI Council' on-demand consultant with full v5 EMA + SMC + Shield + 1H Flow."""
-    lessons_text = "\n".join(f"- {x}" for x in past_lessons[-8:]) if past_lessons else "- Abhi koi purani galti nahi hai."
+    """Manual on-demand 'Ask AI Council' panel showing all 4 strategy engines."""
+    lessons_text = "\n".join(f"- {x}" for x in (past_lessons or [])[-8:]) or "- No prior lessons yet."
     whale_str = _format_whale_summary(quant.get("whale_bias"))
-    smc_block = "No SMC data."
-    if smc:
-        nob = smc.get("nearest_ob")
-        ob_txt = f"{nob['tf']} {nob['side']} OB [{nob['low']} - {nob['high']}] (POI {nob['poi']}, Virgin={nob.get('virgin', True)})" if nob else "None"
-        smc_block = (
-            f"Mode={smc['entry_mode']} | Status={smc['summary_text']} | "
-            f"Shield={smc.get('shield_reason', 'CLEAR')} | "
-            f"Aligned OBs={smc['aligned_ob_count']} | Nearest OB={ob_txt} | SL Hunt={smc['sl_hunt_seen']}"
-        )
+    ms = multi_summary or {}
 
     prompt = f"""
-Tum Tradeswim v5 ke Elite Quant + SMC AI Council ho (BTC Specialist — Capital Protection First).
+Tum Tradeswim v6.2 ke Multi-Strategy AI Consultant ho (SMC + Trap + AMD + Fibonacci | Paper Trading Only).
 
 LIVE DATA ({quant['coin']}/USDT):
-- Live Price: {quant['price']} | ATR(1h): {quant['atr_1h']} | RSI(1h): {quant['rsi_1h']} | ADX(1h): {quant['adx_1h']}
-- 1H Proven EMA ({quant['ema_fast_1h_period']}/{quant['ema_slow_1h_period']}): {quant['ema_1h_trend']} | 4H Proven EMA: {quant['ema_4h_trend']} | Alignment: {quant['aligned_bias']}
-- SMC Engine Status: {smc_block}
-- Funding APR: {quant['funding_apr_pct']}% ({quant['funding_signal']})
-- 1H Synced Whale & Futures Flow: {whale_str}
-- TradingView (1H): {tv_data} | Wallet: ${balance}
+- Price: {quant['price']} | ATR(1h): {quant['atr_1h']} | RSI(1h): {quant['rsi_1h']} | ADX(1h): {quant['adx_1h']}
+- 1H EMA ({quant['ema_fast_1h_period']}/{quant['ema_slow_1h_period']}): {quant['ema_1h_trend']} | 4H EMA: {quant['ema_4h_trend']} | Bias: {quant['aligned_bias']}
+- 4-Engine Summary: {ms}
+- 1H Futures & Whale Flow: {whale_str}
+- TradingView (1H): {tv_data} | Paper Wallet: ${balance}
 
-SELF-LEARNING JOURNAL:
+LEARNING JOURNAL:
 {lessons_text}
 
 RULES:
-1. Kabhi 1H/4H Proven EMA trend ke against advice mat do. Agar Dual EMA mixed hai ya Anti-Squeeze/Spike Shield blocked hai toh strict SKIP do.
-2. Agar Virgin SMC OB + 15m CHoCH + 1H Flow clear hai tabhi Limit Entry + Structural SL plan batao, warna honest WAIT / SKIP do.
-3. "simple_summary" ko 2-3 aasaan Romanized Hindi lines mein likho.
+1. Advisory only — never suggest chasing market price or violating EMA/risk rules.
+2. If no engine has a valid confirmed setup, return "SKIP".
+3. Write "simple_summary" in 2-3 clear Hinglish/English lines.
 
 Return ONLY valid JSON:
 {{
@@ -342,7 +389,7 @@ Return ONLY valid JSON:
   "tp1": 0.0,
   "tp2": 0.0,
   "tp3": 0.0,
-  "simple_summary": "Aasaan bhasha mein 2-3 lines reason"
+  "simple_summary": "2-3 concise lines"
 }}
 """
     result = await ask_ai_json(session, prompt)
@@ -352,20 +399,19 @@ Return ONLY valid JSON:
 
 async def generate_postmortem_lesson(session: aiohttp.ClientSession, trade: dict, reason: str) -> str:
     outcome = "WIN" if float(trade.get("realized_pnl", 0)) > 0 else "LOSS"
+    strat = trade.get("strategy", "SMC")
     prompt = f"""
-Yeh Tradeswim v5 crypto paper trade close hua hai — isse ek concrete future trading rule seekho:
-Coin: {trade['coin']} | Side: {trade['side']} | Outcome: {outcome}
-Mode: {trade.get('entry_mode', 'SMC')} | OB: {trade.get('ob_tf', '1H')} (POI {trade.get('poi_score', 2)}) | SL Hunt: {trade.get('sl_hunt', False)} | Score: {trade['score']}
-Entry: {trade['entry']} | Exit: {trade.get('last_exit_price')} | Net PnL: ${trade['realized_pnl']}
-Close Reason: {reason}
-Original Plan: {trade.get('summary')}
+Tradeswim v6.2 paper trade closed — extract ONE sharp actionable lesson (max 24 words, simple Hinglish):
+Strategy: {strat} ({trade.get('classification', 'STANDARD')}) | Regime: {trade.get('market_regime', 'UNKNOWN')}
+Coin: {trade['coin']} | Side: {trade['side']} | Outcome: {outcome} | Net R: {trade.get('net_r_multiple', 0)}R
+MFE: {trade.get('mfe_r', 0)}R | MAE: {trade.get('mae_r', 0)}R | Net PnL: ${trade['realized_pnl']}
+Close Reason: {reason} | AI Score: {trade.get('ai_score', 0)}
 
-Is trade se 1 sharp, actionable rule (max 24 words, simple Hinglish) JSON mein do jo agle trade mein galti rokne ya winning habit repeat karne mein kaam aaye:
+Return ONLY valid JSON:
 {{"lesson": "..."}}
 """
     try:
         res = await ask_ai_json(session, prompt)
-        tag = f"{trade['coin']} {trade['side']} {outcome}"
-        return f"[{tag}] {res.get('lesson', 'Trend, 1H flow aur anti-squeeze discipline follow karo.')}"
+        return f"[{strat} {trade['side']} {outcome}] {res.get('lesson', 'Discipline aur confirmed structure follow karo.')}"
     except Exception:
-        return f"[{trade['coin']}] Trade closed ({reason}), PnL: ${trade['realized_pnl']}"
+        return f"[{trade['coin']} {trade.get('strategy', 'SMC')}] Closed ({reason}), Net PnL: ${trade['realized_pnl']}"

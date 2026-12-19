@@ -1,9 +1,9 @@
 """
-Tradeswim v5 — Zero-Lookahead Smart Money Concepts (SMC) Swing Engine
+Tradeswim v6 — Zero-Lookahead Smart Money Concepts (SMC) Swing Engine
 Upgrades:
-  1. True Virgin OB Mitigation (stale tapped OBs auto-removed -> matches Kaggle backtest)
-  2. Anti-Squeeze Regime Guard (No SHORT above EMA42 / RSI >= 54 / 1H Higher-High rally)
-  3. 15m/1H Momentum Spike Guard
+  1. True Virgin OB Mitigation (stale tapped OBs auto-removed)
+  2. Clean Price-vs-EMA42 Confirmation (no over-filtering RSI/HH blockers)
+  3. 15x-Safe SL Cap (<= 3.5%) + Fast 1.5R Lock Target + Uncapped Runner
 """
 import time
 from config import (
@@ -45,10 +45,11 @@ def _atr_series(candles: list, period: int = 14) -> list:
     return out
 
 
-def check_regime_guard(coin: str, closed_1h: list, target_dir: int, rsi_1h: float) -> tuple:
+def check_regime_guard(coin: str, closed_1h: list, target_dir: int) -> tuple:
     """
-    Fix #1 — Anti-Squeeze / Price-vs-Fast-EMA + RSI + 1H Structure Guard.
-    Stops shorting into relief rallies above EMA42 (or longing into dumps below EMA42).
+    Clean Proven Confirmation (V5-A / H6):
+    Only blocks shorting while 1H close is above fast EMA42 (or longing below EMA42).
+    No over-filtering hard RSI cap — RSI stays purely advisory for AI Council.
     """
     if target_dir == 0 or len(closed_1h) < 60:
         return True, "CLEAR"
@@ -58,38 +59,17 @@ def check_regime_guard(coin: str, closed_1h: list, target_dir: int, rsi_1h: floa
     ema_fast_now = _ema_series(closes_1h, fast_p)[-1]
     last_c = closed_1h[-1]["c"]
 
-    if target_dir == -1:
-        # 1. Price actively trading above fast EMA (short-squeeze zone)
-        if last_c > ema_fast_now * 1.001:
-            return False, f"PRICE_ABOVE_EMA{fast_p} (No Counter-Rally Short)"
-        # 2. Bullish RSI momentum wave
-        if rsi_1h >= 54.0:
-            return False, f"BULLISH_RSI ({rsi_1h:.1f} >= 54)"
-        # 3. Active 1H Higher-High bullish stair-step
-        c1, c2, c3 = closed_1h[-1], closed_1h[-2], closed_1h[-3]
-        if c1["h"] > c2["h"] > c3["h"] and c1["c"] > c1["o"] and c2["c"] > c2["o"]:
-            return False, "1H_HIGHER_HIGH_BOUNCE"
+    if target_dir == -1 and last_c > ema_fast_now * 1.001:
+        return False, f"PRICE_ABOVE_EMA{fast_p} (Short-Squeeze Zone)"
 
-    elif target_dir == 1:
-        # 1. Price actively trading below fast EMA (dump zone)
-        if last_c < ema_fast_now * 0.999:
-            return False, f"PRICE_BELOW_EMA{fast_p} (No Catching Falling Knife)"
-        # 2. Bearish RSI momentum wave
-        if rsi_1h <= 46.0:
-            return False, f"BEARISH_RSI ({rsi_1h:.1f} <= 46)"
-        # 3. Active 1H Lower-Low bearish stair-step
-        c1, c2, c3 = closed_1h[-1], closed_1h[-2], closed_1h[-3]
-        if c1["l"] < c2["l"] < c3["l"] and c1["c"] < c1["o"] and c2["c"] < c2["o"]:
-            return False, "1H_LOWER_LOW_DUMP"
+    if target_dir == 1 and last_c < ema_fast_now * 0.999:
+        return False, f"PRICE_BELOW_EMA{fast_p} (Dump Zone)"
 
     return True, "CLEAR"
 
 
 def check_momentum_guard(closed_15m: list, closed_1h: list, target_dir: int) -> tuple:
-    """
-    Momentum Exhaustion / Spike Guard.
-    Blocks arming/filling a trade right into a runaway opposing pump/dump.
-    """
+    """Blocks entering directly into an extreme vertical spike candle."""
     if target_dir == 0 or len(closed_15m) < 20 or len(closed_1h) < 20:
         return True, "CLEAR"
 
@@ -102,12 +82,12 @@ def check_momentum_guard(closed_15m: list, closed_1h: list, target_dir: int) -> 
 
     if target_dir == -1 and body15 > 0 and atr15 > 0:
         upper_wick_ratio = (last15["h"] - last15["c"]) / rng15
-        if body15 >= MOMENTUM_15M_SPIKE_ATR * atr15 and upper_wick_ratio < 0.25:
+        if body15 >= MOMENTUM_15M_SPIKE_ATR * atr15 and upper_wick_ratio < 0.22:
             return False, f"15M_PUMP_SPIKE ({body15/atr15:.1f}x ATR)"
 
     if target_dir == 1 and body15 < 0 and atr15 > 0:
         lower_wick_ratio = (last15["c"] - last15["l"]) / rng15
-        if (-body15) >= MOMENTUM_15M_SPIKE_ATR * atr15 and lower_wick_ratio < 0.25:
+        if (-body15) >= MOMENTUM_15M_SPIKE_ATR * atr15 and lower_wick_ratio < 0.22:
             return False, f"15M_DUMP_SPIKE ({(-body15)/atr15:.1f}x ATR)"
 
     last1h = closed_1h[-1]
@@ -116,12 +96,12 @@ def check_momentum_guard(closed_15m: list, closed_1h: list, target_dir: int) -> 
 
     if target_dir == -1 and body1h > 0 and atr1h > 0:
         upper_wick_1h = (last1h["h"] - last1h["c"]) / rng1h
-        if body1h >= MOMENTUM_1H_SURGE_ATR * atr1h and upper_wick_1h < 0.22:
+        if body1h >= MOMENTUM_1H_SURGE_ATR * atr1h and upper_wick_1h < 0.20:
             return False, f"1H_BULL_SURGE ({body1h/atr1h:.1f}x ATR)"
 
     if target_dir == 1 and body1h < 0 and atr1h > 0:
         lower_wick_1h = (last1h["c"] - last1h["l"]) / rng1h
-        if (-body1h) >= MOMENTUM_1H_SURGE_ATR * atr1h and lower_wick_1h < 0.22:
+        if (-body1h) >= MOMENTUM_1H_SURGE_ATR * atr1h and lower_wick_1h < 0.20:
             return False, f"1H_BEAR_SURGE ({(-body1h)/atr1h:.1f}x ATR)"
 
     return True, "CLEAR"
@@ -134,11 +114,7 @@ def detect_active_obs(
     max_age: int = 80,
     max_post_tap_bars: int = 6,
 ) -> list:
-    """
-    Fix #2 — Strictly causal Valid Order Block + True Virgin Mitigation Tracker.
-    Once an OB is tapped, it stays alive ONLY for `max_post_tap_bars` (for active 15m CHoCH),
-    after which it is permanently removed as mitigated/spent (zero stale OB stacking!).
-    """
+    """Strictly causal Valid Order Block + True Virgin Mitigation Tracker."""
     n = len(candles)
     if n < swing_k * 2 + 10:
         return []
@@ -179,18 +155,15 @@ def detect_active_obs(
         hj = candles[j]["h"]
         lj = candles[j]["l"]
 
-        # Update mitigation & drop broken/stale OBs
         kept = []
         for ob in active:
             if (j - ob["born_idx"]) > max_age:
                 continue
-            # Full close through OB invalidates it
             if ob["dir"] == 1 and cj < ob["low"] * 0.996:
                 continue
             if ob["dir"] == -1 and cj > ob["high"] * 1.004:
                 continue
 
-            # Track first tap into virgin OB
             if j > ob["born_idx"]:
                 if ob["first_tap_idx"] == -1:
                     if ob["dir"] == 1 and lj <= ob["high"]:
@@ -198,7 +171,6 @@ def detect_active_obs(
                     elif ob["dir"] == -1 and hj >= ob["low"]:
                         ob["first_tap_idx"] = j
 
-                # Drop mitigated OB once its active CHoCH window has passed
                 if ob["first_tap_idx"] != -1 and (j - ob["first_tap_idx"]) > max_post_tap_bars:
                     continue
 
@@ -300,7 +272,6 @@ def detect_active_obs(
         if len(active) > 8:
             active = active[-8:]
 
-    # Annotate virgin status cleanly
     for ob in active:
         ob["virgin"] = ob["first_tap_idx"] == -1
 
@@ -354,6 +325,10 @@ def _detect_ltf_choch_setup(
 
     min_poi = cfg["min_poi"]
     sl_mult = cfg["sl_atr_mult"]
+    min_sl = float(cfg.get("min_sl_pct", 0.005))
+    max_sl = float(cfg.get("max_sl_pct", 0.035))
+    tp1_r = float(cfg.get("tp1_r", 1.5))
+    tp1_pct = float(cfg.get("tp1_close_pct", 0.40))
     k = 2
 
     sh_at = [0.0] * n
@@ -475,17 +450,17 @@ def _detect_ltf_choch_setup(
             limit_px = sweep_ext + 0.50 * (choch_close - sweep_ext)
             sl_px = min(sweep_ext, ob_l) - sl_mult * atr_1h
             r_dist = limit_px - sl_px
-            tp_2r = limit_px + 2.0 * r_dist
-            cancel_px = limit_px + 2.5 * r_dist
+            tp1_px = limit_px + tp1_r * r_dist
+            cancel_px = limit_px + 2.2 * r_dist
         else:
             limit_px = sweep_ext - 0.50 * (sweep_ext - choch_close)
             sl_px = max(sweep_ext, ob_h) + sl_mult * atr_1h
             r_dist = sl_px - limit_px
-            tp_2r = limit_px - 2.0 * r_dist
-            cancel_px = limit_px - 2.5 * r_dist
+            tp1_px = limit_px - tp1_r * r_dist
+            cancel_px = limit_px - 2.2 * r_dist
 
         sl_pct = abs(limit_px - sl_px) / max(limit_px, 1e-9)
-        if not (0.005 <= sl_pct <= 0.07):
+        if not (min_sl <= sl_pct <= max_sl):
             continue
 
         is_a_plus = (ob["poi"] >= 3) or sl_hunt
@@ -495,6 +470,8 @@ def _detect_ltf_choch_setup(
             "side": "LONG" if target_dir == 1 else "SHORT",
             "entry_mode": "CHOCH_LIMIT",
             "exit_mode": cfg["exit_mode"],
+            "tp1_r": tp1_r,
+            "tp1_close_pct": tp1_pct,
             "trail_atr_mult": cfg["trail_atr_mult"],
             "ob": ob,
             "poi_score": ob["poi"],
@@ -503,7 +480,7 @@ def _detect_ltf_choch_setup(
             "choch_level": round(choch_lvl, 6),
             "limit_price": round(limit_px, 6),
             "stop_loss": round(sl_px, 6),
-            "tp_2r": round(tp_2r, 6),
+            "tp_2r": round(tp1_px, 6),     # Fast TP1 target (1.5R) for chart overlay & paper engine
             "cancel_price": round(cancel_px, 6),
             "sl_dist_pct": round(sl_pct * 100.0, 2),
             "expiry_hours": cfg["limit_expiry_hours"],
@@ -527,6 +504,10 @@ def _detect_direct_ob_setup(
 ):
     min_poi = cfg["min_poi"]
     sl_mult = cfg["sl_atr_mult"]
+    min_sl = float(cfg.get("min_sl_pct", 0.005))
+    max_sl = float(cfg.get("max_sl_pct", 0.035))
+    tp1_r = float(cfg.get("tp1_r", 2.0))
+    tp1_pct = float(cfg.get("tp1_close_pct", 0.0))
     max_dist_pct = cfg["max_ob_dist_pct"]
 
     candidates = []
@@ -550,7 +531,7 @@ def _detect_direct_ob_setup(
             continue
 
         sl_pct = abs(limit_px - sl_px) / max(limit_px, 1e-9)
-        if not (0.005 <= sl_pct <= 0.07):
+        if not (min_sl <= sl_pct <= max_sl):
             continue
 
         candidates.append((dist_pct, ob, limit_px, sl_px, sl_pct))
@@ -563,10 +544,10 @@ def _detect_direct_ob_setup(
 
     r_dist = abs(limit_px - sl_px)
     if target_dir == 1:
-        tp_2r = limit_px + 2.0 * r_dist
+        tp1_px = limit_px + tp1_r * r_dist
         cancel_px = limit_px + 3.0 * r_dist
     else:
-        tp_2r = limit_px - 2.0 * r_dist
+        tp1_px = limit_px - tp1_r * r_dist
         cancel_px = limit_px - 3.0 * r_dist
 
     is_a_plus = (ob["poi"] >= 4) or ob["refined"]
@@ -576,6 +557,8 @@ def _detect_direct_ob_setup(
         "side": "LONG" if target_dir == 1 else "SHORT",
         "entry_mode": "DIRECT_OB_LIMIT",
         "exit_mode": cfg["exit_mode"],
+        "tp1_r": tp1_r,
+        "tp1_close_pct": tp1_pct,
         "trail_atr_mult": cfg["trail_atr_mult"],
         "ob": ob,
         "poi_score": ob["poi"],
@@ -584,7 +567,7 @@ def _detect_direct_ob_setup(
         "choch_level": 0.0,
         "limit_price": round(limit_px, 6),
         "stop_loss": round(sl_px, 6),
-        "tp_2r": round(tp_2r, 6),
+        "tp_2r": round(tp1_px, 6),
         "cancel_price": round(cancel_px, 6),
         "sl_dist_pct": round(sl_pct * 100.0, 2),
         "dist_to_ob_pct": round(dist_pct, 2),
@@ -600,7 +583,7 @@ def analyze_smc(
     candles_15m: list,
     quant: dict,
 ) -> dict:
-    """Master Tradeswim v5 SMC Analyzer with Virgin OB Mitigation + Anti-Squeeze + Spike Shield."""
+    """Master Tradeswim v6 SMC Analyzer: Virgin OBs + Clean Price-vs-EMA42 + 15x Safe SL."""
     cfg = COIN_SMC_CONFIG.get(coin, COIN_SMC_CONFIG["BTC"])
     closed_4h = candles_4h[:-1] if len(candles_4h) > 40 else candles_4h
     closed_1h = candles_1h[:-1] if len(candles_1h) > 60 else candles_1h
@@ -608,7 +591,6 @@ def analyze_smc(
 
     live_price = float(quant["price"])
     atr_1h = float(quant["atr_1h"]) or (live_price * 0.01)
-    rsi_1h = float(quant.get("rsi_1h", 50.0))
 
     pool = _build_refined_ob_pool(closed_4h, closed_1h, live_price)
 
@@ -628,12 +610,12 @@ def analyze_smc(
             key=lambda x: abs(0.5 * (x["low"] + x["high"]) - live_price),
         )
 
-    reg_clear, reg_status = check_regime_guard(coin, closed_1h, target_dir, rsi_1h)
+    reg_clear, reg_status = check_regime_guard(coin, closed_1h, target_dir)
     mom_clear, mom_status = check_momentum_guard(closed_15m, closed_1h, target_dir)
 
     shield_clear = reg_clear and mom_clear
     if not reg_clear:
-        shield_reason = f"SQUEEZE GUARD: {reg_status}"
+        shield_reason = f"EMA42 GUARD: {reg_status}"
     elif not mom_clear:
         shield_reason = f"SPIKE GUARD: {mom_status}"
     else:
@@ -677,7 +659,7 @@ def analyze_smc(
         "momentum_status": mom_status,
         "shield_clear": shield_clear,
         "shield_reason": shield_reason,
-        "active_obs": pool[:3],          # Clean top 3 fresh OBs only
+        "active_obs": pool[:3],
         "aligned_ob_count": len(aligned_obs),
         "nearest_ob": nearest_ob,
         "sl_hunt_seen": sl_hunt_seen,

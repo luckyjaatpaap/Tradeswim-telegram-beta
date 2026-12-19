@@ -21,6 +21,9 @@ from config import (
 )
 
 LOCAL_STATE_FILE = "wallet_state.json"
+SAME_SIDE_MAX_LOSSES = 2
+SAME_SIDE_LOCK_HOURS = 24
+GLOBAL_STREAK_FREEZE_HOURS = 24
 
 
 class PaperTradingEngine:
@@ -32,6 +35,8 @@ class PaperTradingEngine:
             "last_day": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
             "consecutive_losses": 0,
             "freeze_until": 0,
+            "side_loss_streaks": {"LONG": 0, "SHORT": 0},
+            "side_cooldowns": {"LONG": 0, "SHORT": 0},
             "total_fees_paid": 0.0,
             "eth_enabled": ETH_DEFAULT_ENABLED,
             "open_trades": [],
@@ -57,6 +62,12 @@ class PaperTradingEngine:
 
     def _ensure_schema(self):
         self.state.setdefault("eth_enabled", ETH_DEFAULT_ENABLED)
+        self.state.setdefault("side_loss_streaks", {"LONG": 0, "SHORT": 0})
+        self.state.setdefault("side_cooldowns", {"LONG": 0, "SHORT": 0})
+        self.state["side_loss_streaks"].setdefault("LONG", 0)
+        self.state["side_loss_streaks"].setdefault("SHORT", 0)
+        self.state["side_cooldowns"].setdefault("LONG", 0)
+        self.state["side_cooldowns"].setdefault("SHORT", 0)
         self.state.setdefault("pending_orders", [])
         self.state.setdefault("used_setup_keys", [])
         self.state.setdefault("open_trades", [])
@@ -71,6 +82,36 @@ class PaperTradingEngine:
             if item.get("coin") == coin:
                 return True
         return False
+
+    def clear_all_locks(self):
+        self.state["freeze_until"] = 0
+        self.state["consecutive_losses"] = 0
+        self.state["side_loss_streaks"] = {"LONG": 0, "SHORT": 0}
+        self.state["side_cooldowns"] = {"LONG": 0, "SHORT": 0}
+
+    def get_lock_summary(self) -> str:
+        now = time.time()
+        parts = []
+        if now < self.state.get("freeze_until", 0):
+            hrs = round((self.state["freeze_until"] - now) / 3600.0, 1)
+            parts.append(f"❄️ Global Freeze ({hrs}h)")
+        for side in ("LONG", "SHORT"):
+            cd = self.state.get("side_cooldowns", {}).get(side, 0)
+            if now < cd:
+                hrs = round((cd - now) / 3600.0, 1)
+                parts.append(f"🔒 {side} Lock ({hrs}h)")
+        if not parts:
+            cl = self.state.get("consecutive_losses", 0)
+            return f"✅ READY (Loss Streak: {cl}/{MAX_CONSECUTIVE_LOSSES})"
+        return " | ".join(parts)
+
+    def get_streak_context(self, side: str) -> dict:
+        self._ensure_schema()
+        return {
+            "consecutive_losses": int(self.state.get("consecutive_losses", 0)),
+            "same_side_losses": int(self.state["side_loss_streaks"].get(side, 0)),
+            "recent_win_rate": self.get_stats()["win_rate"],
+        }
 
     async def load(self, session: aiohttp.ClientSession):
         base_url = self._sb_base_url()
@@ -157,11 +198,12 @@ class PaperTradingEngine:
             print(f"[Supabase] {self.cloud_status}", flush=True)
 
     def _roll_day_if_needed(self):
+        # Fix #3: Roll ONLY daily drawdown baseline at midnight UTC.
+        # NEVER reset consecutive_losses or side_loss_streaks here (only reset on a WIN)!
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if self.state["last_day"] != today:
             self.state["last_day"] = today
             self.state["daily_start_balance"] = self.state["balance"]
-            self.state["consecutive_losses"] = 0
 
     def has_seen_setup(self, setup_key: str) -> bool:
         return setup_key in self.state.get("used_setup_keys", [])
@@ -173,14 +215,22 @@ class PaperTradingEngine:
         self.state["used_setup_keys"] = keys[-60:]
 
     def can_open_trade(self, coin: str, side: str = None) -> tuple:
+        self._ensure_schema()
         self._roll_day_if_needed()
+
         if coin == "ETH" and not self.is_eth_enabled():
             return False, "ETH Sleep Mode par hai (Sirf BTC active)"
 
         now = time.time()
         if now < self.state["freeze_until"]:
-            mins = int((self.state["freeze_until"] - now) / 60)
-            return False, f"Kill-switch active ({mins} min baaki)"
+            hrs = round((self.state["freeze_until"] - now) / 3600.0, 1)
+            return False, f"Global Kill-Switch active ({hrs}h baaki)"
+
+        if side:
+            side_cd = float(self.state["side_cooldowns"].get(side, 0))
+            if now < side_cd:
+                hrs = round((side_cd - now) / 3600.0, 1)
+                return False, f"Same-Side Lock: {side} 2 SL ke baad {hrs}h locked hai"
 
         active_all = self.state["open_trades"] + self.state.get("pending_orders", [])
         if len(active_all) >= MAX_OPEN_TRADES:
@@ -205,7 +255,9 @@ class PaperTradingEngine:
         """Arms a Zero-Slippage Maker Limit Order (Base 1.0% / A+ 1.5% risk)."""
         now = time.time()
         score = int(ai_review.get("score", 80))
-        is_a_plus = bool(setup.get("is_a_plus")) or (score >= 85)
+        # Stay at safe 1.0% base risk whenever coming off a loss streak
+        in_drawdown_streak = int(self.state.get("consecutive_losses", 0)) >= 1
+        is_a_plus = (not in_drawdown_streak) and (bool(setup.get("is_a_plus")) or (score >= 85))
         risk_pct = HIGH_CONV_RISK_PCT if is_a_plus else BASE_RISK_PCT
 
         order = {
@@ -299,13 +351,13 @@ class PaperTradingEngine:
         prices: dict,
         ema_1h_trends: dict,
         ema_4h_trends: dict,
-        momentum_info: dict = None,
+        shield_info: dict = None,
     ) -> list:
-        """Monitors armed SMC Limit Orders every 30s for Fills, Expiry, Runaway, EMA Flip, or Momentum Spike."""
+        """Monitors armed SMC Limit Orders every 30s for Fills, Expiry, EMA Flip, or Squeeze/Spike Shield."""
         events = []
         still_pending = []
         now = time.time()
-        momentum_info = momentum_info or {}
+        shield_info = shield_info or {}
 
         for o in self.state.get("pending_orders", []):
             coin = o["coin"]
@@ -323,14 +375,14 @@ class PaperTradingEngine:
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Limit Order Time Expired"})
                 continue
 
-            # 2. Momentum Spike Guard Cancellation (Prevents getting run over by violent opposing candle)
-            m_tuple = momentum_info.get(coin)
-            if m_tuple and not m_tuple[0]:
+            # 2. Combined Squeeze + Spike Shield Cancellation
+            s_tuple = shield_info.get(coin)
+            if s_tuple and not s_tuple[0]:
                 events.append(
                     {
                         "type": "LIMIT_CANCELLED",
                         "order": o,
-                        "reason": f"Momentum Spike Shield ({m_tuple[1]})",
+                        "reason": f"Auto-Cancelled by {s_tuple[1]}",
                     }
                 )
                 continue
@@ -340,7 +392,7 @@ class PaperTradingEngine:
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Proven EMA Trend Flipped"})
                 continue
 
-            # 4. Structural SL Broken Before Fill -> Setup Invalidated
+            # 4. Structural SL Broken Before Fill
             if (is_long and px <= o["stop_loss"]) or ((not is_long) and px >= o["stop_loss"]):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "OB Invalidated (Price broke SL zone)"})
                 continue
@@ -499,12 +551,7 @@ class PaperTradingEngine:
         }
 
     def update_positions(self, prices: dict, atrs: dict, ema_trends: dict = None) -> list:
-        """
-        Manages ALL open trades (including any existing ETH trade while ETH is in Sleep Mode):
-        - BTC (RUNNER_BE): At 2.0R -> 30% Maker book + Breakeven SL + 2.5x ATR(1H) Trail
-        - ETH (NO_BE_WIDE_TRAIL): No early BE -> At 2.0R arm 3.0x ATR(1H) Wide Trail on 100%
-        - Both: Reverse Proven 1H EMA Flip Auto-Exit
-        """
+        self._ensure_schema()
         events = []
         still_open = []
         ema_trends = ema_trends or {}
@@ -582,12 +629,27 @@ class PaperTradingEngine:
             if closed:
                 t["closed_at"] = datetime.now(timezone.utc).strftime("%d %b %H:%M UTC")
                 self.state["closed_trades"].append(t)
+                side = t["side"]
+                now = time.time()
+
                 if t["realized_pnl"] < 0:
                     self.state["consecutive_losses"] += 1
+                    self.state["side_loss_streaks"][side] = self.state["side_loss_streaks"].get(side, 0) + 1
+
+                    # Same-side 2 consecutive SL -> 24h lock on that side
+                    if self.state["side_loss_streaks"][side] >= SAME_SIDE_MAX_LOSSES:
+                        self.state["side_cooldowns"][side] = now + SAME_SIDE_LOCK_HOURS * 3600
+                        events[-1]["lock_note"] = f"🔒 {side} side 24h ke liye auto-lock ho gayi (2 lagatar {side} SL)."
+
+                    # Global 3 consecutive SL -> 24h full bot freeze
                     if self.state["consecutive_losses"] >= MAX_CONSECUTIVE_LOSSES:
-                        self.state["freeze_until"] = time.time() + COOLDOWN_HOURS * 3600
+                        self.state["freeze_until"] = now + GLOBAL_STREAK_FREEZE_HOURS * 3600
+                        events[-1]["lock_note"] = "❄️ 3 lagatar SL hit — poora bot 24h ke liye Kill-Switch freeze ho gaya."
                 else:
+                    # Only a WIN resets loss streaks & unlocks that side!
                     self.state["consecutive_losses"] = 0
+                    self.state["side_loss_streaks"][side] = 0
+                    self.state["side_cooldowns"][side] = 0
             else:
                 still_open.append(t)
 

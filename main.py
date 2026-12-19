@@ -11,6 +11,7 @@ from config import (
     BOT_VERSION,
     PAPER_TRADING_ONLY,
     LIVE_TRADING_ENABLED,
+    AMD_CONFLUENCE_ONLY,
     WATCHLIST,
     PRIMARY_TF,
     TREND_TF,
@@ -19,6 +20,8 @@ from config import (
     TREND_CANDLE_LIMIT,
     LTF_CANDLE_LIMIT,
     TRADE_LEVERAGE,
+    TP1_R_MULTIPLE,
+    TP1_CLOSE_PCT,
     STARTING_CAPITAL,
     AI_MIN_APPROVAL_SCORE,
     TELEGRAM_BOT_TOKEN,
@@ -51,7 +54,7 @@ from paper_engine import PaperTradingEngine
 from ai_council import review_v62_setup, run_ai_council, generate_postmortem_lesson
 
 if (not PAPER_TRADING_ONLY) or LIVE_TRADING_ENABLED:
-    raise RuntimeError("Tradeswim v6.2 safety lock: PAPER_TRADING_ONLY must remain True.")
+    raise RuntimeError("Tradeswim v6.3 safety lock: PAPER_TRADING_ONLY must remain True.")
 
 feed = MarketDataFeed()
 paper = PaperTradingEngine()
@@ -76,7 +79,6 @@ def _eth_status_badge() -> str:
 
 
 def _build_chart_setup_overlay(setup_or_order: dict) -> dict:
-    """Safely adapts any SMC/TRAP/AMD/FIB setup or pending order for tv_and_charts.render_trade_chart."""
     if not setup_or_order:
         return None
     side = setup_or_order.get("direction") or setup_or_order.get("side") or "LONG"
@@ -95,7 +97,9 @@ def _build_chart_setup_overlay(setup_or_order: dict) -> dict:
         "limit_price": float(setup_or_order.get("entry_price") or setup_or_order.get("limit_price") or 0.0),
         "stop_loss": float(setup_or_order.get("stop_loss") or 0.0),
         "tp_2r": float(
-            (setup_or_order.get("targets") or {}).get("tp1_15r")
+            (setup_or_order.get("targets") or {}).get("tp1_target")
+            or (setup_or_order.get("targets") or {}).get("tp1_15r")
+            or setup_or_order.get("tp1_target")
             or setup_or_order.get("tp1_15r")
             or setup_or_order.get("tp_2r")
             or 0.0
@@ -198,7 +202,7 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
             form = aiohttp.FormData()
             form.add_field("chat_id", cid)
             form.add_field("title", title)
-            form.add_field("performer", "Tradeswim v6.2")
+            form.add_field("performer", "Tradeswim v6.3")
             form.add_field("audio", wav_bytes, filename=f"{kind}_tune.wav", content_type="audio/wav")
             await session.post(url, data=form, timeout=20)
         except Exception as e:
@@ -207,9 +211,9 @@ async def tg_send_tune(session: aiohttp.ClientSession, kind: str, title: str, ch
 
 async def register_bot_commands(session: aiohttp.ClientSession):
     commands = [
-        {"command": "menu", "description": "🏠 Tradeswim v6.2 Multi-Strategy Hub"},
+        {"command": "menu", "description": "🏠 Tradeswim v6.3 C2 Institutional Hub"},
         {"command": "live", "description": "⚡ Live Position & Armed Limit Orders"},
-        {"command": "scan", "description": "📊 4-Engine BTC Radar (SMC/Trap/AMD/Fib)"},
+        {"command": "scan", "description": "📊 C2 BTC Radar (SMC/HTF Trap/HTF Fib)"},
         {"command": "wallet", "description": "💼 Paper Wallet & Daily 3% Risk Budget"},
         {"command": "whales", "description": "🐋 1H Synced Futures & Whale Flow"},
     ]
@@ -247,6 +251,7 @@ def build_live_trades_view(live_data: dict) -> tuple:
     items = live_data["items"]
     pending = live_data.get("pending", [])
     dr = paper.get_daily_risk_status()
+    tp1_pct_int = int(round(TP1_CLOSE_PCT * 100))
 
     if not items and not pending:
         text = (
@@ -254,7 +259,7 @@ def build_live_trades_view(live_data: dict) -> tuple:
             "━━━━━━━━━━━━━━━━━━━━\n"
             "Abhi koi open BTC position ya pending maker limit order nahi hai.\n\n"
             f"🛡 <b>Daily Risk Budget:</b> <code>{dr['used_pct']:.2f}% / {dr['max_daily_pct']:.2f}%</code>\n"
-            "📡 4 Engines active: <b>SMC • TRAP • AMD • FIB</b> (Paper Only)"
+            f"📡 <b>C2 Engines:</b> SMC • HTF TRAP • HTF FIB (+AMD Boost) | Exit B: {tp1_pct_int}%@{TP1_R_MULTIPLE:.1f}R"
         )
     else:
         blocks = ["⚡ <b>LIVE POSITION &amp; ARMED LIMIT ORDERS</b>"]
@@ -288,11 +293,12 @@ def build_live_trades_view(live_data: dict) -> tuple:
             strat_tag = "+".join(o.get("merged_strategies", [o.get("strategy", "SMC")]))
             fill_pct = int(round((float(o.get("filled_notional", 0.0)) / max(float(o["planned_notional"]), 1.0)) * 100))
             fill_note = f" (Partial {fill_pct}% Filled)" if fill_pct > 0 else ""
+            tp1_val = float(o.get("tp1_target") or o.get("tp1_15r") or 0.0)
             blocks.append(
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"🎯 <b>ARMED MAKER LIMIT — {o['coin']} {o['side']}</b> [{strat_tag} • {o['classification']}]{fill_note}\n"
                 f"📌 <b>Limit:</b> <code>{fmt_price(o['limit_price'])}</code> ({pv['dist_pct']:.2f}% door) | Live: <code>{fmt_price(pv['live_price'])}</code>\n"
-                f"🛡 <b>SL:</b> <code>{fmt_price(o['stop_loss'])}</code> | 🚀 <b>1.5R:</b> <code>{fmt_price(o['tp1_15r'])}</code>\n"
+                f"🛡 <b>SL:</b> <code>{fmt_price(o['stop_loss'])}</code> | 🚀 <b>+{TP1_R_MULTIPLE:.1f}R:</b> <code>{fmt_price(tp1_val)}</code>\n"
                 f"🧠 <b>Scores:</b> Strat {o['strategy_score']}/5 • AI {o['ai_score']}/100 | ⏳ {pv['mins_left']}m left"
             )
 
@@ -347,14 +353,15 @@ def main_menu_view() -> tuple:
     cloud_txt = "☁️ Cloud Sync ON" if paper.cloud_connected else "💾 Local Only"
     total_active = s["open_count"] + s["pending_count"]
     badge = f" ({s['open_count']} Live • {s['pending_count']} Limit)" if total_active > 0 else ""
+    tp1_pct_int = int(round(TP1_CLOSE_PCT * 100))
 
     text = (
-        f"🤖 <b>TRADESWIM v6.2 — MULTI-STRATEGY BTC SCALPER</b>\n"
+        f"🤖 <b>TRADESWIM v6.3 — C2 INSTITUTIONAL BTC ENGINE</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"🧪 <b>Mode:</b> PAPER TRADING ONLY ({int(TRADE_LEVERAGE)}x • 0.50% Risk/Trade)\n"
+        f"🧪 <b>Mode:</b> PAPER ONLY ({int(TRADE_LEVERAGE)}x • 0.50% Risk • Exit B: {tp1_pct_int}%@{TP1_R_MULTIPLE:.1f}R)\n"
         f"💵 <b>Paper Wallet:</b> <code>${s['balance']:,.2f}</code> ({pct_sign}{s['total_pnl_pct']}%)\n"
         f"🛡 <b>Daily Risk Budget:</b> <code>{dr['used_pct']:.2f}% / {dr['max_daily_pct']:.2f}%</code> (00:00 UTC)\n"
-        f"⚙️ <b>4 Engines:</b> SMC • TRAP • AMD • FIB (Max 1 BTC Pos)\n"
+        f"⚙️ <b>C2 Engines:</b> SMC • HTF TRAP • HTF FIB (+AMD Boost)\n"
         f"🔷 <b>ETH:</b> {_eth_status_badge()}\n"
         f"📡 <b>Status:</b> {mode} • {cloud_txt}\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -364,7 +371,7 @@ def main_menu_view() -> tuple:
         "inline_keyboard": [
             [{"text": f"⚡ Live Position & Limits{badge}", "callback_data": "wallet:open"}],
             [
-                {"text": "📊 4-Engine BTC Radar", "callback_data": "menu:radar"},
+                {"text": "📊 C2 BTC Radar", "callback_data": "menu:radar"},
                 {"text": "📈 Charts & AI Sniper", "callback_data": "menu:coins"},
             ],
             [
@@ -383,14 +390,14 @@ def main_menu_view() -> tuple:
 def coins_menu_view() -> tuple:
     eth_lbl = "🔷 ETH / USDT (Active)" if paper.is_eth_enabled() else "🔷 ETH / USDT (😴 Sleep)"
     text = (
-        "📈 <b>CHARTS &amp; MULTI-STRATEGY AI CONSULTANT (v6.2)</b>\n\n"
-        "Primary engine focus is <b>BTC/USDT</b> across 4H/1H/15m/5m/1m.\n"
+        "📈 <b>CHARTS &amp; MULTI-STRATEGY AI CONSULTANT (v6.3 C2)</b>\n\n"
+        "Primary focus is <b>BTC/USDT</b> across 4H/1H/15m/5m/1m.\n"
         "👇 Choose coin:"
     )
     kb = {
         "inline_keyboard": [
             [
-                {"text": "🟠 BTC / USDT (4-Engine Hub)", "callback_data": "coin:BTC"},
+                {"text": "🟠 BTC / USDT (C2 Hub)", "callback_data": "coin:BTC"},
                 {"text": eth_lbl, "callback_data": "coin:ETH"},
             ],
             [{"text": "🏠 Main Menu", "callback_data": "menu:home"}],
@@ -412,13 +419,13 @@ def single_coin_menu_view(coin: str) -> tuple:
             f"📐 <b>Slope(3H):</b> {tc['ema42_slope_pct']:+.3f}% | <b>Vol:</b> {tc['vol_regime']} | <b>ADX:</b> {tc['adx_1h']}\n"
             f"1️⃣ SMC: {eng.get('smc', {}).get('summary_text', '-')}\n"
             f"2️⃣ TRAP: {eng.get('trap', {}).get('summary_text', '-')}\n"
-            f"3️⃣ AMD: {eng.get('amd', {}).get('summary_text', '-')}\n"
-            f"4️⃣ FIB: {eng.get('fib', {}).get('summary_text', '-')}\n"
+            f"3️⃣ FIB: {eng.get('fib', {}).get('summary_text', '-')}\n"
+            f"✨ AMD: {eng.get('amd', {}).get('summary_text', '-')}\n"
         )
     else:
         info = f"Proven EMAs: 1H ({f1}/{s1}) • 4H ({f4}/{s4})\nTap Radar or Chart to fetch fresh closed-candle snapshot.\n"
 
-    text = f"🎯 <b>{coin}/USDT — v6.2 4-ENGINE HUB</b>\n━━━━━━━━━━━━━━━━━━━━\n{info}━━━━━━━━━━━━━━━━━━━━"
+    text = f"🎯 <b>{coin}/USDT — v6.3 C2 ENGINE HUB</b>\n━━━━━━━━━━━━━━━━━━━━\n{info}━━━━━━━━━━━━━━━━━━━━"
     kb = {
         "inline_keyboard": [
             [
@@ -448,7 +455,7 @@ def wallet_menu_view(live_data: dict = None) -> tuple:
         )
 
     text = (
-        f"💼 <b>$1,000 PAPER WALLET SCORECARD (v6.2)</b>\n"
+        f"💼 <b>$1,000 PAPER WALLET SCORECARD (v6.3 C2)</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"💵 <b>Realized Balance:</b> <code>${s['balance']:,.2f}</code>\n"
         f"{live_block}"
@@ -461,7 +468,7 @@ def wallet_menu_view(live_data: dict = None) -> tuple:
     kb = {
         "inline_keyboard": [
             [
-                {"text": "📊 Strategy Stats (4 Engines)", "callback_data": "wallet:strats"},
+                {"text": "📊 Strategy Stats", "callback_data": "wallet:strats"},
                 {"text": "⚡ Live & Limits", "callback_data": "wallet:open"},
             ],
             [
@@ -479,11 +486,12 @@ def wallet_menu_view(live_data: dict = None) -> tuple:
 
 def strategy_stats_view() -> tuple:
     st = paper.get_strategy_stats()
-    lines = ["📊 <b>PER-STRATEGY PERFORMANCE (v6.2)</b>", "━━━━━━━━━━━━━━━━━━━━"]
-    for name in ("SMC", "TRAP", "AMD", "FIB"):
+    lines = ["📊 <b>PER-STRATEGY PERFORMANCE (v6.3 C2)</b>", "━━━━━━━━━━━━━━━━━━━━"]
+    for name in ("SMC", "TRAP", "FIB", "AMD"):
         d = st[name]
+        tag = " (Booster)" if (name == "AMD" and AMD_CONFLUENCE_ONLY) else ""
         lines.append(
-            f"<b>{name}</b>: {d['trades']} trades | WR <b>{d['win_rate']}%</b> | PF <b>{d['profit_factor']}</b>\n"
+            f"<b>{name}{tag}</b>: {d['trades']} trades | WR <b>{d['win_rate']}%</b> | PF <b>{d['profit_factor']}</b>\n"
             f"   Net: <b>{fmt_pnl(d['net_pnl'])}</b> | AvgR: <b>{d['avg_r']:+.2f}R</b> | MFE/MAE: +{d['avg_mfe_r']:.2f}R/{d['avg_mae_r']:.2f}R"
         )
     lines.append("━━━━━━━━━━━━━━━━━━━━")
@@ -496,10 +504,13 @@ def controls_menu_view() -> tuple:
     eth_toggle_lbl = "😴 Put ETH to Sleep" if paper.is_eth_enabled() else "🔷 Wake Up ETH"
     cloud_icon = "☁️ Connected" if paper.cloud_connected else "❌ Local Only"
     status_safe = html.escape(str(paper.cloud_status))
+    amd_lbl = "Confluence-Only Booster" if AMD_CONFLUENCE_ONLY else "Standalone + Booster"
     text = (
-        f"⚙️ <b>TRADESWIM v6.2 CONTROLS</b>\n\n"
+        f"⚙️ <b>TRADESWIM v6.3 C2 CONTROLS</b>\n\n"
         f"🧪 <b>Execution Mode:</b> PAPER ONLY (Live Locked OFF)\n"
-        f"🟠 <b>BTC Engines:</b> SMC + TRAP + AMD + FIB\n"
+        f"🟠 <b>BTC Primary:</b> SMC + HTF TRAP + HTF FIB\n"
+        f"✨ <b>AMD Mode:</b> {amd_lbl}\n"
+        f"🎯 <b>Exit Engine:</b> Exit B ({int(round(TP1_CLOSE_PCT*100))}%@{TP1_R_MULTIPLE:.1f}R + Cost-Adj BE + 1H Trail)\n"
         f"🔷 <b>ETH Engine:</b> {_eth_status_badge()}\n"
         f"☁️ <b>Supabase Sync:</b> {cloud_icon}\n"
         f"🧾 <b>Detail:</b> <code>{status_safe}</code>"
@@ -538,7 +549,6 @@ async def monitor_open_and_pending(session: aiohttp.ClientSession):
     prices = {c: float(d["price"]) for c, d in snapshot.items()}
     funding_map = {c: float(d.get("funding_hourly", 0.0)) for c, d in snapshot.items()}
 
-    # Refresh 1m closed candles & freshness for coins with active orders/positions
     active_coins = sorted(
         set(t["coin"] for t in paper.state["open_trades"])
         | set(o["coin"] for o in paper.state.get("pending_orders", []))
@@ -555,8 +565,8 @@ async def monitor_open_and_pending(session: aiohttp.ClientSession):
         fresh_map[coin] = cached.get("freshness") or {"fresh": True}
 
     changed = False
+    tp1_pct_int = int(round(TP1_CLOSE_PCT * 100))
 
-    # 1. Monitor Pending Maker Limit Orders (Queue / Partial Fill / Cancel Rules)
     if has_pending:
         p_events = paper.check_pending_orders(
             prices=prices,
@@ -569,7 +579,6 @@ async def monitor_open_and_pending(session: aiohttp.ClientSession):
             for ev in p_events:
                 if ev["type"] in ("LIMIT_FILLED", "LIMIT_PARTIAL_FILLED"):
                     t = ev["trade"]
-                    o = ev["order"]
                     strat_tag = "+".join(t.get("merged_strategies", [t["strategy"]]))
                     tag_fill = "PARTIAL FILL (50%)" if ev["partial"] else "MAKER LIMIT FILLED"
                     msg = (
@@ -577,7 +586,7 @@ async def monitor_open_and_pending(session: aiohttp.ClientSession):
                         f"⚙️ <b>Engine:</b> {strat_tag} ({t['classification']})\n\n"
                         f"📍 <b>Fill Price:</b> <code>{fmt_price(t['entry'])}</code> (Maker 0.02%)\n"
                         f"🛡 <b>Structural SL:</b> <code>{fmt_price(t['stop_loss'])}</code>\n"
-                        f"🚀 <b>+1.5R Fast Lock:</b> <code>{fmt_price(t['tp1'])}</code> (40% + Cost-Adj BE)\n"
+                        f"🚀 <b>+{TP1_R_MULTIPLE:.1f}R Runner Lock:</b> <code>{fmt_price(t['tp1'])}</code> ({tp1_pct_int}% + Cost-Adj BE)\n"
                         f"💼 <b>Margin:</b> ${t['margin']} | Notional: ${t['notional']} | Qty: {t['filled_qty']}"
                     )
                     kb = {"inline_keyboard": [[{"text": "⚡ Live P&L", "callback_data": "wallet:open"}, {"text": "🏠 Menu", "callback_data": "menu:home"}]]}
@@ -592,7 +601,6 @@ async def monitor_open_and_pending(session: aiohttp.ClientSession):
                     )
                     await tg_send_text(session, msg, ALLOWED_CHAT_IDS)
 
-    # 2. Monitor Active Open Positions (Funding, MFE/MAE, +1.5R BE, Confirmed 1H Trail)
     if paper.state["open_trades"]:
         events = paper.update_positions(
             prices=prices,
@@ -639,12 +647,11 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
     snapshot = await feed.fetch_market_snapshot(session)
     whales = await feed.fetch_whale_bias(session)
 
-    # Single synchronized multi-timeframe data fetch for BTC (4H/1H/15m/5m/1m + live spread)
+    # Synchronized multi-timeframe closed-candle bundle for BTC (4H/1H/15m/5m/1m + live spread)
     btc_bundle = await feed.fetch_mtf_bundle(session, "BTC")
     btc_fresh = validate_data_freshness(btc_bundle["candles"], btc_bundle["spread"])
     closed = btc_fresh["closed_candles"]
 
-    # Keep existing quant_engine snapshot for backward-compatible UI & Ask AI
     btc_q = analyze_coin("BTC", btc_bundle["candles"]["1h"], btc_bundle["candles"]["4h"], snapshot["BTC"], whales["BTC"], "MIXED")
     btc_tv = await fetch_tv_consensus(session, "BTC", PRIMARY_TF)
 
@@ -653,11 +660,15 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
             closed["4h"], closed["1h"], closed["15m"], btc_bundle["spread"], coin="BTC"
         )
         smc_res = run_smc_engine("BTC", closed["4h"], closed["1h"], closed["15m"], trend_ctx, btc_fresh["status"])
-        trap_amd_res = run_trap_and_amd_engines("BTC", closed["15m"], closed["5m"], trend_ctx, whales["BTC"], btc_fresh["status"])
-        fib_res = run_fib_engine("BTC", closed["15m"], closed["5m"], trend_ctx, smc_res["active_obs"], btc_fresh["status"])
+        trap_amd_res = run_trap_and_amd_engines(
+            "BTC", closed["1h"], closed["15m"], closed["5m"], trend_ctx, whales["BTC"], btc_fresh["status"]
+        )
+        fib_res = run_fib_engine(
+            "BTC", closed["1h"], closed["15m"], closed["5m"], trend_ctx, smc_res["active_obs"], btc_fresh["status"]
+        )
 
         raw_setups = list(smc_res["setups"]) + list(trap_amd_res["setups"]) + list(fib_res["setups"])
-        merged_setups = classify_and_merge_setups(raw_setups)
+        merged_setups = classify_and_merge_setups(raw_setups, amd_confluence_only=AMD_CONFLUENCE_ONLY)
     else:
         trend_ctx = {
             "market_regime": "DATA_STALE",
@@ -666,6 +677,7 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
             "ema_4h_trend": btc_q["ema_4h_trend"],
             "aligned_bias": btc_q["aligned_bias"],
             "ema42_slope_pct": 0.0,
+            "advisory_notes": [],
             "atr_1h": btc_q["atr_1h"],
             "atr_1h_pct": 0.0,
             "rsi_1h": btc_q["rsi_1h"],
@@ -699,13 +711,13 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
         "atr_1h": trend_ctx["atr_1h"],
     }
 
-    # --- AUTONOMOUS PAPER EXECUTION PIPELINE (TOP DEDUPLICATED CANDIDATE ONLY) ---
+    # --- AUTONOMOUS PAPER EXECUTION PIPELINE (C2 TOP DEDUPLICATED CANDIDATE) ---
     if can_trade_now and btc_fresh["fresh"] and merged_setups:
+        tp1_pct_int = int(round(TP1_CLOSE_PCT * 100))
         for cand in merged_setups:
             if paper.has_seen_setup(cand["setup_id"], cand.get("event_key")):
                 continue
 
-            # 1. Deterministic Risk Gate
             risk_plan = paper.validate_and_size_setup(cand, btc_bundle["spread"])
             if not risk_plan["approved"]:
                 a_row = paper.log_audit(
@@ -723,7 +735,6 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                 await paper.save(session)
                 continue
 
-            # 2. AI Council Read-Only Audit (logged separately from deterministic signal)
             ai_review = await review_v62_setup(
                 session=session,
                 setup=cand,
@@ -768,7 +779,6 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                 await paper.save(session)
                 continue
 
-            # 3. Arm Maker Limit Order (strictly max 1 BTC position/order)
             order = paper.arm_limit_order(
                 setup=cand,
                 risk_plan=risk_plan,
@@ -778,7 +788,6 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
             )
             await paper.save(session)
 
-            # 4. Send HD Chart + Alert
             chart_png = render_trade_chart(
                 "BTC",
                 btc_bundle["candles"]["1h"],
@@ -796,12 +805,12 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                 else ""
             )
             caption = (
-                f"<b>{dir_emoji} (PAPER {int(TRADE_LEVERAGE)}x): BTC/USDT</b>\n"
+                f"<b>{dir_emoji} (PAPER {int(TRADE_LEVERAGE)}x • v6.3 C2): BTC/USDT</b>\n"
                 f"⚙️ <b>Engine:</b> {strat_tag} | <b>Tier:</b> {order['classification']} ({order['strategy_score']}/5)\n"
                 f"🧠 <b>AI Council:</b> APPROVE ({order['ai_score']}/100) | <b>Regime:</b> {trend_ctx['market_regime']}\n\n"
                 f"📌 <b>Maker Limit:</b> <code>{fmt_price(order['limit_price'])}</code> (Spread {btc_bundle['spread']['spread_bps']}bps)\n"
                 f"🛡 <b>Struct SL:</b>   <code>{fmt_price(order['stop_loss'])}</code> ({risk_plan['sl_dist_pct']}% | Liq {risk_plan['liq_dist_pct']}%)\n"
-                f"🚀 <b>+1.5R Lock:</b>  <code>{fmt_price(order['tp1_15r'])}</code> (40% + Cost-Adj BE)\n"
+                f"🚀 <b>+{TP1_R_MULTIPLE:.1f}R Lock:</b>  <code>{fmt_price(order['tp1_target'])}</code> ({tp1_pct_int}% + Cost-Adj BE)\n"
                 f"{tp2_line}"
                 f"💼 <b>Risk:</b> 0.50% (${risk_plan['risk_usd']}) | Daily Budget: {risk_plan['projected_daily_risk_pct']*100:.2f}%/3.00%\n\n"
                 f"💬 <b>Council Audit:</b>\n{order['summary']}"
@@ -813,9 +822,8 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
                 ]
             }
             await tg_send_photo(session, chart_png, caption, ALLOWED_CHAT_IDS, reply_markup=kb)
-            break  # Max 1 BTC order/position armed per event
+            break
 
-    # Build Multi-Strategy Radar Summary
     dr = paper.get_daily_risk_status()
     align_icon = "🟢" if trend_ctx["aligned_bias"] == "BULLISH" else "🔴" if trend_ctx["aligned_bias"] == "BEARISH" else "⚪"
     w = whales["BTC"]
@@ -831,25 +839,29 @@ async def run_full_scan(session: aiohttp.ClientSession, execute_trades: bool = T
         reasons = trend_ctx["block_reasons_long"] if trend_ctx["aligned_bias"] == "BULLISH" else trend_ctx["block_reasons_short"]
         gate_txt = f"🛡 FILTERED ({', '.join(reasons[:2])})"
 
+    adv_notes = trend_ctx.get("advisory_notes") or []
+    adv_line = f"   ℹ️ <b>Advisory:</b> {', '.join(adv_notes)}\n" if adv_notes else ""
+
     eth_px = snapshot.get("ETH", {}).get("price", 0.0)
     lines = [
-        "📊 <b>TRADESWIM v6.2 — 4-ENGINE BTC RADAR</b>",
+        "📊 <b>TRADESWIM v6.3 — C2 INSTITUTIONAL BTC RADAR</b>",
         "━━━━━━━━━━━━━━━━━━━━",
         f"🟠 <b>BTC/USDT</b>  <code>{fmt_price(btc_q['price'])}</code>  |  Spread: <b>{btc_bundle['spread']['spread_bps']} bps</b>",
         f"   {align_icon} 1H(42/419): <b>{trend_ctx['ema_1h_trend']}</b> • 4H(11/102): <b>{trend_ctx['ema_4h_trend']}</b> • Slope: <b>{trend_ctx['ema42_slope_pct']:+.3f}%</b>",
         f"   🧭 Regime: <b>{trend_ctx['market_regime']}</b> • Vol: <b>{trend_ctx['vol_regime']}</b> • ADX: {trend_ctx['adx_1h']}",
         f"   🚦 Common Gate: <b>{gate_txt}</b>",
-        f"   1️⃣ <b>SMC:</b> {smc_res['summary_text']}",
-        f"   2️⃣ <b>TRAP:</b> {trap_amd_res['trap']['summary_text']}",
-        f"   3️⃣ <b>AMD:</b> {trap_amd_res['amd']['summary_text']}",
-        f"   4️⃣ <b>FIB:</b> {fib_res['summary_text']}",
+        adv_line.rstrip("\n") if adv_line else None,
+        f"   1️⃣ <b>SMC (4H→1H):</b> {smc_res['summary_text']}",
+        f"   2️⃣ <b>HTF TRAP (1H):</b> {trap_amd_res['trap']['summary_text']}",
+        f"   3️⃣ <b>HTF FIB (1H):</b> {fib_res['summary_text']}",
+        f"   ✨ <b>AMD Booster:</b> {trap_amd_res['amd']['summary_text']}",
         f"   🐋 <b>1H Flow:</b> {flow_tag} • 📺 TV: <b>{btc_tv['rating']}</b> • Feed: <b>{btc_fresh['status']}</b>",
         f"🔷 <b>ETH</b>  <code>{fmt_price(eth_px)}</code>  —  <b>{_eth_status_badge()}</b>",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"🛡 Daily Risk Budget: <b>{dr['used_pct']:.2f}% / {dr['max_daily_pct']:.2f}%</b>  •  Paper Only",
+        f"🛡 Daily Risk: <b>{dr['used_pct']:.2f}% / {dr['max_daily_pct']:.2f}%</b>  •  Exit B ({int(round(TP1_CLOSE_PCT*100))}%@{TP1_R_MULTIPLE:.1f}R)",
         f"🕒 Updated: {datetime.now(timezone.utc).strftime('%H:%M UTC')}",
     ]
-    return "\n".join(lines)
+    return "\n".join(x for x in lines if x is not None)
 
 
 # ================= CALLBACK & COMMAND ROUTER =================
@@ -909,7 +921,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_show_panel(session, chat_id, msg, f"📋 <b>RECENT DECISION AUDIT LOG</b>\n\n{body}", kb)
 
     elif data == "menu:radar":
-        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>Scanning 4 Engines (SMC • TRAP • AMD • FIB) across 4H/1H/15m/5m/1m...</b>")
+        panel = await tg_show_panel(session, chat_id, msg, "🔍 <b>Scanning C2 Institutional Engines (SMC • HTF TRAP • HTF FIB + AMD Boost)...</b>")
         target_id = panel.get("result", {}).get("message_id") or msg_id
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {
@@ -963,7 +975,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
         await tg_send_photo(
             session,
             png,
-            f"📊 <b>{coin}/USDT ({tf.upper()}) — v6.2 Multi-Strategy View</b>\n💵 Price: <code>{fmt_price(candles[-1]['c'])}</code> | 📺 TV: <b>{tv['rating']}</b>",
+            f"📊 <b>{coin}/USDT ({tf.upper()}) — v6.3 C2 Institutional View</b>\n💵 Price: <code>{fmt_price(candles[-1]['c'])}</code> | 📺 TV: <b>{tv['rating']}</b>",
             chat_id,
             reply_markup=kb,
         )
@@ -971,7 +983,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
 
     elif data.startswith("askai:"):
         coin = data.split(":")[1]
-        panel = await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI Council v6.2 analyzing {coin}/USDT across 4 engines...</b>")
+        panel = await tg_show_panel(session, chat_id, msg, f"🧠 <b>AI Council v6.3 analyzing {coin}/USDT across C2 engines...</b>")
         target_msg_id = panel.get("result", {}).get("message_id") or msg_id
         try:
             if coin == "BTC":
@@ -993,7 +1005,7 @@ async def handle_callback(session: aiohttp.ClientSession, cb: dict):
             dec = plan.get("decision", "SKIP")
             badge = "🚀 LONG" if dec == "LONG" else "📉 SHORT" if dec == "SHORT" else "⏳ WAIT / SKIP"
             txt = (
-                f"🧠 <b>AI COUNCIL v6.2 — {coin}/USDT</b>\n"
+                f"🧠 <b>AI COUNCIL v6.3 — {coin}/USDT</b>\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"📌 <b>Advice:</b> {badge} (Score: {plan.get('score', 0)}/100)\n"
                 f"💵 <b>Price:</b> {fmt_price(q['price'])} | 📺 TV(1H): <b>{tv['rating']}</b>\n"
@@ -1095,7 +1107,7 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
     if not text or not chat_id:
         return
     if not _is_authorized(chat_id):
-        await tg_send_text(session, f"🔒 Private Tradeswim v6.2 Bot. Your Chat ID: <code>{chat_id}</code>", chat_id)
+        await tg_send_text(session, f"🔒 Private Tradeswim v6.3 Bot. Your Chat ID: <code>{chat_id}</code>", chat_id)
         return
 
     cmd = text.split()[0].lower()
@@ -1113,7 +1125,7 @@ async def handle_text_command(session: aiohttp.ClientSession, msg: dict):
         txt, kb = wallet_menu_view(live_data)
         await tg_send_text(session, txt, chat_id, kb)
     elif cmd == "/scan":
-        loading = await tg_send_text(session, "🔍 Running 4-Engine BTC Radar...", chat_id)
+        loading = await tg_send_text(session, "🔍 Running C2 Institutional BTC Radar...", chat_id)
         radar_txt = await run_full_scan(session, execute_trades=False)
         kb = {"inline_keyboard": [[{"text": "📈 Charts & AI", "callback_data": "menu:coins"}, {"text": "🏠 Menu", "callback_data": "menu:home"}]]}
         await tg_send_text(session, radar_txt, chat_id, kb)
@@ -1160,7 +1172,7 @@ async def market_scanner_loop(session: aiohttp.ClientSession):
                 await run_full_scan(session, execute_trades=True)
             await monitor_open_and_pending(session)
         except Exception as e:
-            await notify_error(session, "Market Scanner / v6.2 Multi-Strategy", e)
+            await notify_error(session, "Market Scanner / v6.3 C2 Engine", e)
         tick += 1
         await asyncio.sleep(30)
 
@@ -1173,7 +1185,9 @@ async def health_handler(request):
             "version": BOT_VERSION,
             "paper_trading_only": PAPER_TRADING_ONLY,
             "live_trading_enabled": LIVE_TRADING_ENABLED,
-            "engines": ["SMC", "TRAP", "AMD", "FIB"],
+            "primary_engines": ["SMC", "TRAP", "FIB"],
+            "amd_mode": "CONFLUENCE_ONLY" if AMD_CONFLUENCE_ONLY else "STANDALONE",
+            "exit_mode": f"EXIT_B_{int(round(TP1_CLOSE_PCT*100))}pct_at_{TP1_R_MULTIPLE}R_1H_TRAIL",
             "cloud_sync": paper.cloud_connected,
             "wallet_usd": s["balance"],
             "daily_risk_used_pct": s["daily_risk"]["used_pct"],
@@ -1199,7 +1213,7 @@ async def start_server():
         txt, kb = main_menu_view()
         await tg_send_text(
             session,
-            "🟢 <b>Tradeswim v6.2 (4-Engine BTC Scalper • PAPER ONLY) Online!</b>\n\n" + txt,
+            f"🟢 <b>Tradeswim v6.3 (C2 Winner • Exit B {int(round(TP1_CLOSE_PCT*100))}%@{TP1_R_MULTIPLE:.1f}R • PAPER ONLY) Online!</b>\n\n" + txt,
             ALLOWED_CHAT_IDS,
             reply_markup=kb,
         )

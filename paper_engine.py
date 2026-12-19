@@ -9,7 +9,9 @@ from config import (
     BASE_RISK_PCT,
     HIGH_CONV_RISK_PCT,
     MAX_OPEN_TRADES,
+    TRADE_LEVERAGE,
     MAX_LEVERAGE,
+    ENABLE_LOSS_LOCKS,
     DAILY_MAX_DRAWDOWN_PCT,
     MAX_CONSECUTIVE_LOSSES,
     COOLDOWN_HOURS,
@@ -90,6 +92,8 @@ class PaperTradingEngine:
         self.state["side_cooldowns"] = {"LONG": 0, "SHORT": 0}
 
     def get_lock_summary(self) -> str:
+        if not ENABLE_LOSS_LOCKS:
+            return "🔓 ZERO-LOCK PAPER MODE (Fast Testing)"
         now = time.time()
         parts = []
         if now < self.state.get("freeze_until", 0):
@@ -107,6 +111,12 @@ class PaperTradingEngine:
 
     def get_streak_context(self, side: str) -> dict:
         self._ensure_schema()
+        if not ENABLE_LOSS_LOCKS:
+            return {
+                "consecutive_losses": 0,
+                "same_side_losses": 0,
+                "recent_win_rate": self.get_stats()["win_rate"],
+            }
         return {
             "consecutive_losses": int(self.state.get("consecutive_losses", 0)),
             "same_side_losses": int(self.state["side_loss_streaks"].get(side, 0)),
@@ -198,8 +208,6 @@ class PaperTradingEngine:
             print(f"[Supabase] {self.cloud_status}", flush=True)
 
     def _roll_day_if_needed(self):
-        # Fix #3: Roll ONLY daily drawdown baseline at midnight UTC.
-        # NEVER reset consecutive_losses or side_loss_streaks here (only reset on a WIN)!
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if self.state["last_day"] != today:
             self.state["last_day"] = today
@@ -222,15 +230,16 @@ class PaperTradingEngine:
             return False, "ETH Sleep Mode par hai (Sirf BTC active)"
 
         now = time.time()
-        if now < self.state["freeze_until"]:
-            hrs = round((self.state["freeze_until"] - now) / 3600.0, 1)
-            return False, f"Global Kill-Switch active ({hrs}h baaki)"
+        if ENABLE_LOSS_LOCKS:
+            if now < self.state["freeze_until"]:
+                hrs = round((self.state["freeze_until"] - now) / 3600.0, 1)
+                return False, f"Global Kill-Switch active ({hrs}h baaki)"
 
-        if side:
-            side_cd = float(self.state["side_cooldowns"].get(side, 0))
-            if now < side_cd:
-                hrs = round((side_cd - now) / 3600.0, 1)
-                return False, f"Same-Side Lock: {side} 2 SL ke baad {hrs}h locked hai"
+            if side:
+                side_cd = float(self.state["side_cooldowns"].get(side, 0))
+                if now < side_cd:
+                    hrs = round((side_cd - now) / 3600.0, 1)
+                    return False, f"Same-Side Lock: {side} 2 SL ke baad {hrs}h locked hai"
 
         active_all = self.state["open_trades"] + self.state.get("pending_orders", [])
         if len(active_all) >= MAX_OPEN_TRADES:
@@ -242,21 +251,21 @@ class PaperTradingEngine:
             if side and item["side"] == side:
                 return False, f"Correlation Lock: {item['coin']} mein {side} already active/armed hai"
 
-        daily_dd = (self.state["daily_start_balance"] - self.state["balance"]) / max(
-            self.state["daily_start_balance"], 1.0
-        )
-        if daily_dd >= DAILY_MAX_DRAWDOWN_PCT:
-            self.state["freeze_until"] = now + COOLDOWN_HOURS * 3600
-            return False, "Daily -3% drawdown limit hit, bot 12h ke liye freeze"
+        if ENABLE_LOSS_LOCKS:
+            daily_dd = (self.state["daily_start_balance"] - self.state["balance"]) / max(
+                self.state["daily_start_balance"], 1.0
+            )
+            if daily_dd >= DAILY_MAX_DRAWDOWN_PCT:
+                self.state["freeze_until"] = now + COOLDOWN_HOURS * 3600
+                return False, "Daily -3% drawdown limit hit, bot 12h ke liye freeze"
 
         return True, "OK"
 
     def arm_limit_order(self, setup: dict, ai_review: dict) -> dict:
-        """Arms a Zero-Slippage Maker Limit Order (Base 1.0% / A+ 1.5% risk)."""
+        """Arms a Zero-Slippage Maker Limit Order (15x Leverage | Base 1.25% / A+ 1.75% risk)."""
         now = time.time()
         score = int(ai_review.get("score", 80))
-        # Stay at safe 1.0% base risk whenever coming off a loss streak
-        in_drawdown_streak = int(self.state.get("consecutive_losses", 0)) >= 1
+        in_drawdown_streak = ENABLE_LOSS_LOCKS and (int(self.state.get("consecutive_losses", 0)) >= 1)
         is_a_plus = (not in_drawdown_streak) and (bool(setup.get("is_a_plus")) or (score >= 85))
         risk_pct = HIGH_CONV_RISK_PCT if is_a_plus else BASE_RISK_PCT
 
@@ -270,6 +279,8 @@ class PaperTradingEngine:
             "risk_pct": risk_pct,
             "entry_mode": setup["entry_mode"],
             "exit_mode": setup["exit_mode"],
+            "tp1_r": float(setup.get("tp1_r", 1.5)),
+            "tp1_close_pct": float(setup.get("tp1_close_pct", 0.40)),
             "trail_atr_mult": float(setup.get("trail_atr_mult", 2.5)),
             "poi_score": int(setup.get("poi_score", 2)),
             "sl_hunt": bool(setup.get("sl_hunt", False)),
@@ -301,8 +312,8 @@ class PaperTradingEngine:
             sl_dist = 0.005
 
         notional = min(risk_usd / sl_dist, self.state["balance"] * MAX_LEVERAGE)
-        leverage = round(max(1.0, min(MAX_LEVERAGE, notional / max(self.state["balance"] * 0.4, 1.0))), 1)
-        margin = round(notional / leverage, 2)
+        leverage = round(float(TRADE_LEVERAGE), 1)
+        margin = round(notional / max(leverage, 1.0), 2)
         fee_rate = MAKER_FEE_RATE if is_maker else TAKER_FEE_RATE
         entry_fee = round(notional * fee_rate, 2)
 
@@ -310,7 +321,9 @@ class PaperTradingEngine:
         self.state["total_fees_paid"] = round(self.state["total_fees_paid"] + entry_fee, 2)
 
         r_dist = abs(fill_price - sl)
-        tp_2r = round(fill_price + 2.0 * r_dist, 6) if side == "LONG" else round(fill_price - 2.0 * r_dist, 6)
+        tp1_r = float(order.get("tp1_r", 1.5))
+        tp1_close_pct = float(order.get("tp1_close_pct", 0.40))
+        tp1_px = round(fill_price + tp1_r * r_dist, 6) if side == "LONG" else round(fill_price - tp1_r * r_dist, 6)
 
         trade = {
             "id": int(time.time()),
@@ -319,7 +332,9 @@ class PaperTradingEngine:
             "score": order["score"],
             "is_a_plus": order.get("is_a_plus", False),
             "entry_mode": order.get("entry_mode", "CHOCH_LIMIT"),
-            "exit_mode": order.get("exit_mode", "RUNNER_BE"),
+            "exit_mode": order.get("exit_mode", "FAST_LOCK_RUNNER"),
+            "tp1_r": tp1_r,
+            "tp1_close_pct": tp1_close_pct,
             "trail_atr_mult": float(order.get("trail_atr_mult", 2.5)),
             "poi_score": int(order.get("poi_score", 2)),
             "sl_hunt": bool(order.get("sl_hunt", False)),
@@ -327,7 +342,7 @@ class PaperTradingEngine:
             "entry": round(fill_price, 6),
             "stop_loss": round(sl, 6),
             "initial_sl": round(sl, 6),
-            "tp1": tp_2r,
+            "tp1": tp1_px,
             "tp2": 0.0,
             "tp3": 0.0,
             "notional": round(notional, 2),
@@ -353,7 +368,7 @@ class PaperTradingEngine:
         ema_4h_trends: dict,
         shield_info: dict = None,
     ) -> list:
-        """Monitors armed SMC Limit Orders every 30s for Fills, Expiry, EMA Flip, or Squeeze/Spike Shield."""
+        """Monitors armed SMC Limit Orders every 30s for Fills, Expiry, EMA Flip, or EMA42/Spike Shield."""
         events = []
         still_pending = []
         now = time.time()
@@ -370,12 +385,10 @@ class PaperTradingEngine:
             e1 = ema_1h_trends.get(coin)
             e4 = ema_4h_trends.get(coin)
 
-            # 1. Expiry Check
             if now >= float(o.get("expires_at", 0)):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Limit Order Time Expired"})
                 continue
 
-            # 2. Combined Squeeze + Spike Shield Cancellation
             s_tuple = shield_info.get(coin)
             if s_tuple and not s_tuple[0]:
                 events.append(
@@ -387,23 +400,19 @@ class PaperTradingEngine:
                 )
                 continue
 
-            # 3. Dual EMA Trend Flip Cancellation
             if (is_long and (e1 == "BEAR" or e4 == "BEAR")) or ((not is_long) and (e1 == "BULL" or e4 == "BULL")):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Proven EMA Trend Flipped"})
                 continue
 
-            # 4. Structural SL Broken Before Fill
             if (is_long and px <= o["stop_loss"]) or ((not is_long) and px >= o["stop_loss"]):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "OB Invalidated (Price broke SL zone)"})
                 continue
 
-            # 5. Ran Away Without Retest
             cancel_px = float(o.get("cancel_price", 0))
             if cancel_px > 0 and ((is_long and px >= cancel_px) or ((not is_long) and px <= cancel_px)):
                 events.append({"type": "LIMIT_CANCELLED", "order": o, "reason": "Price Ran Away Without Retest"})
                 continue
 
-            # 6. Maker Limit Fill Check
             touched = (is_long and px <= o["limit_price"]) or ((not is_long) and px >= o["limit_price"])
             if touched:
                 trade = self._fill_limit_order(o, float(o["limit_price"]), is_maker=True)
@@ -475,18 +484,20 @@ class PaperTradingEngine:
             net_trade_pnl = round(booked_pnl + floating_pnl, 2)
             roi_pct = round((net_trade_pnl / margin) * 100.0, 1)
 
-            exit_mode = t.get("exit_mode", "RUNNER_BE")
-            tp_2r = float(t.get("tp1", 0.0))
+            exit_mode = t.get("exit_mode", "FAST_LOCK_RUNNER")
+            tp1_px = float(t.get("tp1", 0.0))
+            tp1_r = float(t.get("tp1_r", 1.5))
+            tp1_pct_int = int(round(float(t.get("tp1_close_pct", 0.40)) * 100))
 
             if not t.get("tp1_hit"):
-                next_tp_lbl = "2R Runner Gate"
-                next_tp_px = tp_2r
+                next_tp_lbl = f"{tp1_r:.1f}R Fast Lock"
+                next_tp_px = tp1_px
                 if exit_mode == "NO_BE_WIDE_TRAIL":
-                    stage_txt = "2R tak wait (No Early BE — Wide ETH Trail)"
+                    stage_txt = f"{tp1_r:.1f}R tak wait (No Early BE — Wide ETH Trail)"
                 else:
-                    stage_txt = "2R target ki taraf (30% Book + BE + Trail)"
+                    stage_txt = f"{tp1_r:.1f}R Fast Lock ({tp1_pct_int}% Book + BE + Uncapped Runner)"
             else:
-                next_tp_lbl = "NO-CAP RUNNER"
+                next_tp_lbl = "UNCAPPED RUNNER"
                 next_tp_px = 0.0
                 tr_m = t.get("trail_atr_mult", 2.5)
                 stage_txt = f"Runner Active ({tr_m}x ATR Trail + 1H EMA Flip)"
@@ -551,6 +562,12 @@ class PaperTradingEngine:
         }
 
     def update_positions(self, prices: dict, atrs: dict, ema_trends: dict = None) -> list:
+        """
+        Tradeswim v6 Fast-Lock + Uncapped Runner Exit Engine:
+        - BTC (FAST_LOCK_RUNNER): At 1.5R -> Book 40% Maker + Move SL to Breakeven + 60% 2.5x ATR(1H) Uncapped Trail
+        - ETH (NO_BE_WIDE_TRAIL): At 2.0R -> Arm 3.0x ATR(1H) Wide Trail on 100%
+        - Both: Reverse Proven 1H EMA Flip Auto-Exit
+        """
         self._ensure_schema()
         events = []
         still_open = []
@@ -565,8 +582,10 @@ class PaperTradingEngine:
 
             is_long = t["side"] == "LONG"
             atr = float(atrs.get(coin) or (px * 0.01))
-            exit_mode = t.get("exit_mode", "RUNNER_BE")
+            exit_mode = t.get("exit_mode", "FAST_LOCK_RUNNER")
             trail_mult = float(t.get("trail_atr_mult", 3.0 if exit_mode == "NO_BE_WIDE_TRAIL" else 2.5))
+            tp1_r = float(t.get("tp1_r", 1.5 if exit_mode == "FAST_LOCK_RUNNER" else 2.0))
+            tp1_close_pct = float(t.get("tp1_close_pct", 0.40 if exit_mode == "FAST_LOCK_RUNNER" else 0.30))
             closed = False
 
             sl_hit = (px <= t["stop_loss"]) if is_long else (px >= t["stop_loss"])
@@ -586,33 +605,35 @@ class PaperTradingEngine:
                 events.append({"type": "CLOSED", "trade": t, "pnl": t["realized_pnl"], "step_pnl": pnl, "reason": reason})
 
             else:
-                tp_2r = float(t.get("tp1", 0.0))
-                hit_2r = tp_2r > 0 and ((px >= tp_2r) if is_long else (px <= tp_2r))
+                tp1_px = float(t.get("tp1", 0.0))
+                hit_tp1 = tp1_px > 0 and ((px >= tp1_px) if is_long else (px <= tp1_px))
 
-                if not t.get("tp1_hit") and hit_2r:
+                if not t.get("tp1_hit") and hit_tp1:
                     t["tp1_hit"] = True
                     t["trail_armed"] = True
-                    if exit_mode == "NO_BE_WIDE_TRAIL":
+                    if exit_mode == "NO_BE_WIDE_TRAIL" or tp1_close_pct <= 0.0:
                         events.append(
                             {
                                 "type": "MILESTONE",
                                 "trade": t,
                                 "pnl": 0.0,
-                                "reason": f"2.0R Reached — Wide {trail_mult}x ATR(1H) Trail Armed (100% Runner)",
+                                "reason": f"{tp1_r:.1f}R Reached — Wide {trail_mult}x ATR(1H) Trail Armed (100% Runner)",
                             }
                         )
                     else:
-                        pnl = self._book_portion(t, 0.30, tp_2r, is_maker=True)
-                        be_buf = t["entry"] * 0.0015
+                        pnl = self._book_portion(t, tp1_close_pct, tp1_px, is_maker=True)
+                        be_buf = t["entry"] * 0.0012
                         be_sl = round(t["entry"] + be_buf if is_long else t["entry"] - be_buf, 6)
                         if (is_long and be_sl > t["stop_loss"]) or ((not is_long) and be_sl < t["stop_loss"]):
                             t["stop_loss"] = be_sl
+                        pct_lbl = int(round(tp1_close_pct * 100))
+                        rem_lbl = 100 - pct_lbl
                         events.append(
                             {
                                 "type": "PARTIAL",
                                 "trade": t,
                                 "pnl": pnl,
-                                "reason": f"2.0R Hit (30% Booked, SL Breakeven, {trail_mult}x ATR Runner)",
+                                "reason": f"{tp1_r:.1f}R Fast Lock ({pct_lbl}% Booked, SL Breakeven, {rem_lbl}% Uncapped Runner)",
                             }
                         )
 
@@ -636,17 +657,15 @@ class PaperTradingEngine:
                     self.state["consecutive_losses"] += 1
                     self.state["side_loss_streaks"][side] = self.state["side_loss_streaks"].get(side, 0) + 1
 
-                    # Same-side 2 consecutive SL -> 24h lock on that side
-                    if self.state["side_loss_streaks"][side] >= SAME_SIDE_MAX_LOSSES:
-                        self.state["side_cooldowns"][side] = now + SAME_SIDE_LOCK_HOURS * 3600
-                        events[-1]["lock_note"] = f"🔒 {side} side 24h ke liye auto-lock ho gayi (2 lagatar {side} SL)."
+                    if ENABLE_LOSS_LOCKS:
+                        if self.state["side_loss_streaks"][side] >= SAME_SIDE_MAX_LOSSES:
+                            self.state["side_cooldowns"][side] = now + SAME_SIDE_LOCK_HOURS * 3600
+                            events[-1]["lock_note"] = f"🔒 {side} side 24h ke liye auto-lock ho gayi (2 lagatar {side} SL)."
 
-                    # Global 3 consecutive SL -> 24h full bot freeze
-                    if self.state["consecutive_losses"] >= MAX_CONSECUTIVE_LOSSES:
-                        self.state["freeze_until"] = now + GLOBAL_STREAK_FREEZE_HOURS * 3600
-                        events[-1]["lock_note"] = "❄️ 3 lagatar SL hit — poora bot 24h ke liye Kill-Switch freeze ho gaya."
+                        if self.state["consecutive_losses"] >= MAX_CONSECUTIVE_LOSSES:
+                            self.state["freeze_until"] = now + GLOBAL_STREAK_FREEZE_HOURS * 3600
+                            events[-1]["lock_note"] = "❄️ 3 lagatar SL hit — poora bot 24h ke liye Kill-Switch freeze ho gaya."
                 else:
-                    # Only a WIN resets loss streaks & unlocks that side!
                     self.state["consecutive_losses"] = 0
                     self.state["side_loss_streaks"][side] = 0
                     self.state["side_cooldowns"][side] = 0

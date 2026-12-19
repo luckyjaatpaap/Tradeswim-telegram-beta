@@ -3,13 +3,28 @@ import json
 import time
 import aiohttp
 from datetime import datetime, timezone
-from config import WATCHLIST, HL_INFO_URL, DANGER_UTC_WINDOWS
+from config import (
+    WATCHLIST,
+    HL_INFO_URL,
+    DANGER_UTC_WINDOWS,
+    TREND_TF,
+    PRIMARY_TF,
+    LTF_TF,
+    M5_TF,
+    M1_TF,
+    TREND_CANDLE_LIMIT,
+    PRIMARY_CANDLE_LIMIT,
+    LTF_CANDLE_LIMIT,
+    M5_CANDLE_LIMIT,
+    M1_CANDLE_LIMIT,
+)
 
 BINANCE_DATA_URL = "https://data-api.binance.vision/api/v3"
 OKX_API_URL = "https://www.okx.com/api/v5"
 GATE_API_URL = "https://api.gateio.ws/api/v4"
 
 INTERVAL_MS = {
+    "1m": 60 * 1000,
     "5m": 5 * 60 * 1000,
     "15m": 15 * 60 * 1000,
     "30m": 30 * 60 * 1000,
@@ -19,6 +34,7 @@ INTERVAL_MS = {
 }
 
 OKX_BAR_MAP = {
+    "1m": "1m",
     "5m": "5m",
     "15m": "15m",
     "30m": "30m",
@@ -70,6 +86,95 @@ class MarketDataFeed:
 
         raise RuntimeError("Hyperliquid 429 limit hit after retries")
 
+    async def fetch_orderbook_spread(self, session: aiohttp.ClientSession, coin: str) -> dict:
+        """
+        Fetches live best bid/ask for Spread Guard & realistic limit execution simulation.
+        Never fabricates spread data — returns is_valid=False if all venues fail.
+        """
+        now_ms = int(time.time() * 1000)
+
+        # 1. Binance Data Vision bookTicker
+        try:
+            url = f"{BINANCE_DATA_URL}/ticker/bookTicker"
+            async with session.get(url, params={"symbol": f"{coin}USDT"}, timeout=8) as resp:
+                if resp.status == 200:
+                    d = await resp.json()
+                    bid = float(d["bidPrice"])
+                    ask = float(d["askPrice"])
+                    if bid > 0 and ask >= bid:
+                        mid = 0.5 * (bid + ask)
+                        spread_bps = ((ask - bid) / mid) * 10_000.0
+                        return {
+                            "bid": bid,
+                            "ask": ask,
+                            "mid": mid,
+                            "spread_bps": round(spread_bps, 3),
+                            "source": "BINANCE_VISION",
+                            "fetched_at_ms": now_ms,
+                            "is_valid": True,
+                        }
+        except Exception:
+            pass
+
+        # 2. OKX Spot Ticker fallback
+        try:
+            url = f"{OKX_API_URL}/market/ticker"
+            async with session.get(url, params={"instId": f"{coin}-USDT"}, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    rows = data.get("data", [])
+                    if rows:
+                        bid = float(rows[0]["bidPx"])
+                        ask = float(rows[0]["askPx"])
+                        if bid > 0 and ask >= bid:
+                            mid = 0.5 * (bid + ask)
+                            spread_bps = ((ask - bid) / mid) * 10_000.0
+                            return {
+                                "bid": bid,
+                                "ask": ask,
+                                "mid": mid,
+                                "spread_bps": round(spread_bps, 3),
+                                "source": "OKX",
+                                "fetched_at_ms": now_ms,
+                                "is_valid": True,
+                            }
+        except Exception:
+            pass
+
+        # 3. Gate.io Ticker fallback
+        try:
+            url = f"{GATE_API_URL}/spot/tickers"
+            async with session.get(url, params={"currency_pair": f"{coin}_USDT"}, timeout=8) as resp:
+                if resp.status == 200:
+                    rows = await resp.json()
+                    if rows:
+                        bid = float(rows[0]["highest_bid"])
+                        ask = float(rows[0]["lowest_ask"])
+                        if bid > 0 and ask >= bid:
+                            mid = 0.5 * (bid + ask)
+                            spread_bps = ((ask - bid) / mid) * 10_000.0
+                            return {
+                                "bid": bid,
+                                "ask": ask,
+                                "mid": mid,
+                                "spread_bps": round(spread_bps, 3),
+                                "source": "GATE",
+                                "fetched_at_ms": now_ms,
+                                "is_valid": True,
+                            }
+        except Exception:
+            pass
+
+        return {
+            "bid": 0.0,
+            "ask": 0.0,
+            "mid": 0.0,
+            "spread_bps": 999.0,
+            "source": "UNAVAILABLE",
+            "fetched_at_ms": now_ms,
+            "is_valid": False,
+        }
+
     async def _fetch_okx_snapshot_fallback(self, session: aiohttp.ClientSession) -> dict:
         url = f"{OKX_API_URL}/market/tickers"
         async with session.get(url, params={"instType": "SPOT"}, timeout=15) as resp:
@@ -95,6 +200,7 @@ class MarketDataFeed:
                 "funding_apr_pct": 0.0,
                 "cross_funding": {},
                 "premium_pct": 0.0,
+                "fetched_at_ms": int(time.time() * 1000),
             }
         return snapshot
 
@@ -106,6 +212,7 @@ class MarketDataFeed:
             rows = await resp.json()
 
         snapshot = {}
+        now_ms = int(time.time() * 1000)
         for r in rows:
             coin = r["symbol"].replace("USDT", "")
             if coin not in WATCHLIST:
@@ -120,6 +227,7 @@ class MarketDataFeed:
                 "funding_apr_pct": 0.0,
                 "cross_funding": {},
                 "premium_pct": 0.0,
+                "fetched_at_ms": now_ms,
             }
         return snapshot
 
@@ -148,6 +256,7 @@ class MarketDataFeed:
             universe = meta_ctx[0]["universe"]
             ctxs = meta_ctx[1]
             snapshot = {}
+            now_ms = int(now * 1000)
 
             for idx, meta in enumerate(universe):
                 coin = meta["name"]
@@ -175,6 +284,7 @@ class MarketDataFeed:
                     "funding_apr_pct": round(funding_hr * 24 * 365 * 100, 2),
                     "cross_funding": self.funding_cache.get(coin, {}),
                     "premium_pct": round(float(ctx.get("premium", 0.0)) * 100, 4),
+                    "fetched_at_ms": now_ms,
                 }
             return snapshot
         except Exception as e:
@@ -229,12 +339,12 @@ class MarketDataFeed:
         return collected[-limit:]
 
     async def fetch_candles(
-        self, session: aiohttp.ClientSession, coin: str, interval: str = "1h", limit: int = 1000
+        self, session: aiohttp.ClientSession, coin: str, interval: str = "1h", limit: int = 900
     ) -> list:
-        """Deep 1000-candle fetcher: Binance Data Vision -> Gate.io -> OKX Paginated -> Hyperliquid."""
+        """Multi-timeframe candle fetcher (1m/5m/15m/1h/4h): Binance Vision -> Gate -> OKX -> Hyperliquid."""
         tf = interval.lower()
-        req_limit = min(max(limit, 120), 1000)
-        min_acceptable = min(req_limit, 600) if req_limit >= 600 else min(req_limit, 100)
+        req_limit = min(max(limit, 100), 1000)
+        min_acceptable = min(req_limit, 600) if req_limit >= 600 else min(req_limit, 80)
         best_backup = []
 
         # 1. Binance Data Vision
@@ -331,10 +441,9 @@ class MarketDataFeed:
 
         return best_backup
 
-    # ================= UPGRADE 3: 1H SYNCED WHALE & FUTURES OI FLOW =================
+    # ================= 1H SYNCED WHALE & FUTURES OI FLOW =================
 
     async def _fetch_okx_1h_taker_volume(self, session: aiohttp.ClientSession, coin: str):
-        """OKX 1H Futures Taker Buy vs Sell Volume (synced with our 1H/4H Swing Engine)."""
         try:
             url = f"{OKX_API_URL}/rubik/stat/taker-volume"
             params = {"ccy": coin, "instType": "CONTRACTS", "period": "1H"}
@@ -343,7 +452,6 @@ class MarketDataFeed:
                     data = await resp.json()
                     rows = data.get("data", [])
                     if rows:
-                        # OKX schema: [ts, sellVol, buyVol] (newest first)
                         sell_1h = float(rows[0][1])
                         buy_1h = float(rows[0][2])
                         tot = buy_1h + sell_1h
@@ -358,7 +466,6 @@ class MarketDataFeed:
         return None
 
     async def _fetch_okx_1h_oi_delta(self, session: aiohttp.ClientSession, coin: str):
-        """OKX 1H Futures Open Interest Delta % (new money entering vs positions closing)."""
         try:
             url = f"{OKX_API_URL}/rubik/stat/contracts/open-interest-volume"
             params = {"ccy": coin, "period": "1H"}
@@ -367,7 +474,6 @@ class MarketDataFeed:
                     data = await resp.json()
                     rows = data.get("data", [])
                     if len(rows) >= 2:
-                        # OKX schema: [ts, oi, vol] (newest first)
                         cur_oi = float(rows[0][1])
                         prev_oi = float(rows[1][1])
                         if prev_oi > 0:
@@ -377,7 +483,6 @@ class MarketDataFeed:
         return None
 
     async def _fetch_top_trader_long_pct_1h(self, session: aiohttp.ClientSession, coin: str):
-        """OKX 1H Futures Pro Accounts Long/Short Ratio."""
         try:
             url = f"{OKX_API_URL}/rubik/stat/contracts/long-short-account-ratio"
             params = {"ccy": coin, "period": "1H"}
@@ -405,8 +510,8 @@ class MarketDataFeed:
                             (float(t["px"]) * float(t["sz"]), t.get("side") == "sell")
                             for t in rows
                         ]
-        except Exception as e:
-            print(f"[OKX Trades Fallback {coin}] {e}", flush=True)
+        except Exception:
+            pass
 
         try:
             url = f"{GATE_API_URL}/spot/trades"
@@ -419,8 +524,8 @@ class MarketDataFeed:
                             (float(t["price"]) * float(t["amount"]), t.get("side") == "sell")
                             for t in rows
                         ]
-        except Exception as e:
-            print(f"[Gate Trades Fallback {coin}] {e}", flush=True)
+        except Exception:
+            pass
 
         return []
 
@@ -433,7 +538,6 @@ class MarketDataFeed:
             self._fetch_top_trader_long_pct_1h(session, coin),
         )
 
-        # 1. Short-Term Live Spot Whale Tape
         big_buy, big_sell, big_count = 0.0, 0.0, 0
         tot_buy, tot_sell = 0.0, 0.0
 
@@ -442,7 +546,6 @@ class MarketDataFeed:
                 tot_sell += usd
             else:
                 tot_buy += usd
-
             if usd >= min_usd:
                 big_count += 1
                 if is_sell:
@@ -466,7 +569,6 @@ class MarketDataFeed:
         else:
             tape_bias = "NEUTRAL"
 
-        # 2. 1H Synced Futures Taker Bias (Primary for 1H/4H Swing)
         taker_1h_buy = 0.0
         taker_1h_sell = 0.0
         taker_1h_buy_pct = None
@@ -483,20 +585,15 @@ class MarketDataFeed:
             else:
                 taker_1h_bias = "NEUTRAL"
 
-        # Combined Swing Net Bias: 1H Futures Taker takes priority; Live Tape confirms or acts as fallback
         if taker_1h_bias in ("BULLISH", "BEARISH"):
-            if tape_bias == taker_1h_bias:
+            if tape_bias in (taker_1h_bias, "NEUTRAL"):
                 net_bias = taker_1h_bias
-            elif tape_bias == "NEUTRAL":
-                net_bias = taker_1h_bias
+            elif taker_1h_buy_pct is not None and taker_1h_buy_pct >= 57.0:
+                net_bias = "BULLISH"
+            elif taker_1h_buy_pct is not None and taker_1h_buy_pct <= 43.0:
+                net_bias = "BEARISH"
             else:
-                # 1H Taker vs live tape conflicting -> stay cautious NEUTRAL unless 1H is extreme (>=57% / <=43%)
-                if taker_1h_buy_pct is not None and taker_1h_buy_pct >= 57.0:
-                    net_bias = "BULLISH"
-                elif taker_1h_buy_pct is not None and taker_1h_buy_pct <= 43.0:
-                    net_bias = "BEARISH"
-                else:
-                    net_bias = "NEUTRAL"
+                net_bias = "NEUTRAL"
         else:
             net_bias = tape_bias
 
@@ -529,3 +626,30 @@ class MarketDataFeed:
             self.last_whale_bias_fetch = now
 
         return bias
+
+    async def fetch_mtf_bundle(self, session: aiohttp.ClientSession, coin: str = "BTC") -> dict:
+        """
+        Fetches a single synchronized multi-timeframe snapshot (4H, 1H, 15m, 5m, 1m + spread)
+        so all four strategy engines evaluate identical market data.
+        """
+        c4h, c1h, c15m, c5m, c1m, spread = await asyncio.gather(
+            self.fetch_candles(session, coin, TREND_TF, TREND_CANDLE_LIMIT),
+            self.fetch_candles(session, coin, PRIMARY_TF, PRIMARY_CANDLE_LIMIT),
+            self.fetch_candles(session, coin, LTF_TF, LTF_CANDLE_LIMIT),
+            self.fetch_candles(session, coin, M5_TF, M5_CANDLE_LIMIT),
+            self.fetch_candles(session, coin, M1_TF, M1_CANDLE_LIMIT),
+            self.fetch_orderbook_spread(session, coin),
+        )
+        bundle = {
+            "coin": coin,
+            "candles": {
+                "4h": c4h,
+                "1h": c1h,
+                "15m": c15m,
+                "5m": c5m,
+                "1m": c1m,
+            },
+            "spread": spread,
+            "fetched_at_ms": int(time.time() * 1000),
+        }
+        return bundle

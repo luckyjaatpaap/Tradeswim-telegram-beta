@@ -1,9 +1,9 @@
 """
-Tradeswim v7 — Module 15: Independent Paper Trading Runner & Live Dashboard
+Tradeswim v7 — Module 15: Independent Paper Trading Runner, Interactive Telegram UI & Web Dashboard
 Completely separate from Tradeswim v6.3 (main.py).
 Run independently via:
     python -m v7_scalper.paper_dashboard
-Endpoints (default port 10007):
+Endpoints:
     GET  /health          -> JSON status & paper-only lock check
     GET  /dashboard       -> Live HTML status, daily movement KPI & 23-metric dashboard
     GET  /metrics         -> Full 23-metric analytics JSON
@@ -12,8 +12,10 @@ Endpoints (default port 10007):
 """
 import asyncio
 import html
+import os
 import time
 import traceback
+from datetime import datetime, timezone
 import aiohttp
 from aiohttp import web
 
@@ -48,6 +50,13 @@ if (not PAPER_TRADING_ONLY) or LIVE_TRADING_ENABLED:
     raise RuntimeError("SAFETY LOCK: v7_scalper.paper_dashboard cannot run outside PAPER_TRADING_ONLY mode.")
 
 
+def _parse_chat_ids(raw: str) -> list:
+    return [x.strip() for x in (raw or "").split(",") if x.strip()]
+
+
+V7_ALLOWED_CHAT_IDS = _parse_chat_ids(V7_TELEGRAM_CHAT_ID)
+
+
 class V7PaperBotController:
     def __init__(self):
         self.logger = V7ExecutionLogger()
@@ -57,6 +66,8 @@ class V7PaperBotController:
         self.exec_mgr = V7ExecutionAndTradeManager(self.daily_risk, STARTING_CAPITAL)
         self.journal = V7TradeJournal()
         self.last_snapshot = {}
+        self.cycle_count = 0
+        self.last_update_id = 0
 
         saved_exec = self.journal.load_all()
         if saved_exec:
@@ -65,25 +76,257 @@ class V7PaperBotController:
         else:
             self.logger.log("INFO", "BOOT", f"Initialized fresh v7 paper wallet | Balance=${STARTING_CAPITAL:.2f}")
 
-    async def notify_v7_telegram(self, session: aiohttp.ClientSession, text: str):
-        """Optional isolated Telegram alert channel for v7 (requires dedicated V7_TELEGRAM_BOT_TOKEN)."""
-        if not V7_TELEGRAM_BOT_TOKEN or not V7_TELEGRAM_CHAT_ID:
+    # ================= TELEGRAM HELPERS (DEDICATED v7 BOT) =================
+
+    async def tg_api(self, session: aiohttp.ClientSession, method: str, payload: dict):
+        if not V7_TELEGRAM_BOT_TOKEN:
+            return {}
+        url = f"https://api.telegram.org/bot{V7_TELEGRAM_BOT_TOKEN}/{method}"
+        async with session.post(url, json=payload, timeout=20) as resp:
+            return await resp.json()
+
+    async def notify_v7_telegram(self, session: aiohttp.ClientSession, text: str, chat_id=None, reply_markup: dict = None):
+        if not V7_TELEGRAM_BOT_TOKEN:
             return
+        targets = [str(chat_id)] if chat_id else V7_ALLOWED_CHAT_IDS
+        for cid in targets:
+            try:
+                payload = {"chat_id": cid, "text": text, "parse_mode": "HTML"}
+                if reply_markup:
+                    payload["reply_markup"] = reply_markup
+                await self.tg_api(session, "sendMessage", payload)
+            except Exception as e:
+                self.logger.log("WARN", "TG_V7", f"Send failed ({cid}): {e}")
+
+    async def tg_edit(self, session: aiohttp.ClientSession, chat_id: str, msg_id: int, text: str, reply_markup: dict = None):
+        payload = {"chat_id": str(chat_id), "message_id": msg_id, "text": text, "parse_mode": "HTML"}
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        res = await self.tg_api(session, "editMessageText", payload)
+        if not res.get("ok") and "message is not modified" not in str(res.get("description", "")).lower():
+            await self.notify_v7_telegram(session, text, chat_id=chat_id, reply_markup=reply_markup)
+
+    async def register_v7_commands(self, session: aiohttp.ClientSession):
+        if not V7_TELEGRAM_BOT_TOKEN:
+            return
+        cmds = [
+            {"command": "start", "description": "🏠 Tradeswim v7.0 Quick Scalper Menu"},
+            {"command": "menu", "description": "🏠 Main Dashboard & Status"},
+            {"command": "radar", "description": "📡 4-Engine Scalp Radar & Regime"},
+            {"command": "live", "description": "⚡ Active Position & Pending Limits"},
+            {"command": "metrics", "description": "📊 23-Metric Paper Stats & Daily KPI"},
+        ]
         try:
-            url = f"https://api.telegram.org/bot{V7_TELEGRAM_BOT_TOKEN}/sendMessage"
-            payload = {"chat_id": V7_TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}
-            async with session.post(url, json=payload, timeout=15) as _:
-                pass
+            await self.tg_api(session, "setMyCommands", {"commands": cmds})
         except Exception as e:
-            self.logger.log("WARN", "TG_V7", f"Notification failed: {e}")
+            self.logger.log("WARN", "TG_V7", f"setMyCommands failed: {e}")
+
+    def _is_authorized(self, chat_id: str) -> bool:
+        return (not V7_ALLOWED_CHAT_IDS) or (str(chat_id) in V7_ALLOWED_CHAT_IDS)
+
+    def build_menu_view(self) -> tuple:
+        m = compute_v7_analytics(self.journal.closed_trades, STARTING_CAPITAL)
+        d = self.daily_risk.get_daily_summary(self.exec_mgr.balance)
+        snap = self.last_snapshot or {}
+        mtf = snap.get("mtf_ctx") or {}
+        px = snap.get("price", 0.0)
+        halt_txt = f"🚨 HALTED ({d['emergency_reason']})" if d["emergency_halt"] else "🟢 ACTIVE (15s Scan)"
+
+        text = (
+            f"⚡ <b>TRADESWIM {V7_VERSION.upper()}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🧪 <b>Mode:</b> PAPER ONLY (15x • 1% Risk • Fixed 1:{INITIAL_RR_RATIO} RR)\n"
+            f"💵 <b>Paper Wallet:</b> <code>${self.exec_mgr.balance:,.2f}</code> ({m['net_roi_pct']:+.2f}%)\n"
+            f"🟠 <b>BTC/USDT:</b> <code>${px:,.2f}</code> | <b>Regime:</b> {mtf.get('market_regime', 'WARMING_UP')}\n"
+            f"🛡 <b>UTC Day ({d['utc_day']}):</b> {d['daily_trades']}/{d['max_daily_trades']} Trades • "
+            f"Loss Streak: {d['daily_consecutive_losses']}/{d['max_consecutive_losses']}\n"
+            f"📈 <b>Today PnL:</b> ${d['daily_realized_pnl_usd']:+.2f} | <b>BTC Move:</b> {d['gross_favorable_move_usdt']:+.1f} USDT\n"
+            f"⚡ <b>Open / Pending:</b> {len(self.exec_mgr.open_positions)} Live • {len(self.exec_mgr.pending_orders)} Limit\n"
+            f"📡 <b>Status:</b> {halt_txt}\n"
+            f"━━━━━━━━━━━━━━━━━━━━"
+        )
+        kb = {
+            "inline_keyboard": [
+                [
+                    {"text": "📡 v7 Scalp Radar", "callback_data": "v7:radar"},
+                    {"text": "⚡ Live & Limits", "callback_data": "v7:live"},
+                ],
+                [
+                    {"text": "📊 23-Metric Stats", "callback_data": "v7:metrics"},
+                    {"text": "🧾 Recent Logs", "callback_data": "v7:logs"},
+                ],
+                [{"text": "🔄 Refresh Menu", "callback_data": "v7:home"}],
+            ]
+        }
+        return text, kb
+
+    def build_radar_view(self) -> tuple:
+        snap = self.last_snapshot or {}
+        mtf = snap.get("mtf_ctx") or {}
+        eng = snap.get("engines") or {}
+        if not snap:
+            text = "📡 <b>v7 SCALP RADAR</b>\nFirst market scan complete hone ka wait kar raha hai (~15s)..."
+        else:
+            blocks = mtf.get("block_reasons") or []
+            gate = "🟢 TRADING OPEN" if mtf.get("trading_allowed") else f"🛡 FILTERED ({', '.join(blocks[:2])})"
+            text = (
+                f"📡 <b>TRADESWIM v7 — 4-ENGINE SCALP RADAR</b>\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🟠 <b>BTC/USDT:</b> <code>${snap.get('price', 0):,.2f}</code> | <b>Spread:</b> {mtf.get('spread_bps', '-')} bps\n"
+                f"🧭 <b>Bias:</b> 1H={mtf.get('bias_1h', '-')} • 15m={mtf.get('bias_15m', '-')} • 5m={mtf.get('bias_5m', '-')}\n"
+                f"📊 <b>Quality:</b> {mtf.get('market_regime', '-')} ({mtf.get('weekend_status', '-')})\n"
+                f"   ATR5m: {mtf.get('atr_5m_pct', '-')}% • ADX15: {mtf.get('adx_15m', '-')} • CHOP15: {mtf.get('chop_15m', '-')} • RVOL: {mtf.get('rvol_5m_recent_max', '-')}x\n"
+                f"🚦 <b>Gate:</b> {gate}\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"🅰️ <b>SMC Quick:</b> {html.escape(str(eng.get('SMC_SCALP', '-')))}\n"
+                f"🅱️ <b>HTF Trap:</b> {html.escape(str(eng.get('TRAP_SCALP', '-')))}\n"
+                f"🅲 <b>Fibonacci:</b> {html.escape(str(eng.get('FIB_SCALP', '-')))}\n"
+                f"🅳 <b>AMD Boost:</b> {html.escape(str(eng.get('AMD_FILTER', '-')))}\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"📶 Feed: <b>{snap.get('freshness', '-')}</b> • {datetime.now(timezone.utc).strftime('%H:%M:%S UTC')}"
+            )
+        kb = {"inline_keyboard": [[{"text": "🔄 Refresh Radar", "callback_data": "v7:radar"}, {"text": "🏠 Menu", "callback_data": "v7:home"}]]}
+        return text, kb
+
+    def build_live_view(self) -> tuple:
+        px = float((self.last_snapshot or {}).get("price", 0.0))
+        lines = ["⚡ <b>v7 LIVE POSITION &amp; PENDING LIMITS</b>", "━━━━━━━━━━━━━━━━━━━━"]
+        if not self.exec_mgr.open_positions and not self.exec_mgr.pending_orders:
+            lines.append("Abhi koi open BTC position ya pending scalp limit nahi hai.")
+        for p in self.exec_mgr.open_positions:
+            ent = float(p["entry_price"])
+            qty = float(p["filled_qty"])
+            upnl = ((px - ent) * qty if p["direction"] == "LONG" else (ent - px) * qty) if px > 0 else 0.0
+            lines.append(
+                f"🟠 <b>OPEN {p['direction']}</b> [{p['strategy']} • {p['score']}/100]\n"
+                f"📍 Entry: <code>${ent:,.2f}</code> | Live: <code>${px:,.2f}</code>\n"
+                f"💰 Float PnL: <b>${upnl:+.2f}</b> | Qty: {qty} BTC\n"
+                f"🛡 SL: <code>${p['stop_loss']:,.2f}</code> | 🎯 TP(1.2R): <code>${p['take_profit']:,.2f}</code>\n"
+                f"✅ Protective Verified: <b>{p['protective_verified']}</b>"
+            )
+        for o in self.exec_mgr.pending_orders:
+            lines.append(
+                f"🎯 <b>PENDING {o['direction']} LIMIT</b> [{o['strategy']} • {o['score']}/100]\n"
+                f"📌 Limit: <code>${o['limit_price']:,.2f}</code> | SL: <code>${o['stop_loss']:,.2f}</code> | TP: <code>${o['take_profit']:,.2f}</code>\n"
+                f"📦 Qty: {o['filled_qty']}/{o['planned_qty']} BTC"
+            )
+        kb = {"inline_keyboard": [[{"text": "🔄 Refresh Live", "callback_data": "v7:live"}, {"text": "🏠 Menu", "callback_data": "v7:home"}]]}
+        return "\n".join(lines), kb
+
+    def build_metrics_view(self) -> tuple:
+        m = compute_v7_analytics(self.journal.closed_trades, STARTING_CAPITAL)
+        d = self.daily_risk.get_daily_summary(self.exec_mgr.balance)
+        loc = d["local_today"]
+        sc = m["strategy_contribution"]
+        text = (
+            f"📊 <b>TRADESWIM v7 — PAPER SCORECARD</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💵 <b>Balance:</b> <code>${self.exec_mgr.balance:,.2f}</code> (Net: ${m['net_profit_usd']:+.2f} / {m['net_roi_pct']:+.2f}%)\n"
+            f"🎯 <b>Trades:</b> {m['total_trades']} (W:{m['winning_trades']} / L:{m['losing_trades']} | WR: <b>{m['win_rate_pct']}%</b>)\n"
+            f"📈 <b>PF:</b> {m['profit_factor']} | <b>AvgR:</b> {m['avg_r_per_trade']:+.3f} | <b>Exp:</b> ${m['expectancy_usd']:+.2f}\n"
+            f"📉 <b>Max DD:</b> -{m['max_drawdown_pct']}% | <b>Max Loss Streak:</b> {m['max_consecutive_losses']}\n"
+            f"🧾 <b>Costs:</b> Fee -${m['fees_paid_usd']:.2f} | Slip -${m['slippage_cost_usd']:.2f} | Fund ${m['funding_paid_usd']:+.2f}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"📅 <b>Today ({loc['timezone']} {loc['local_day']}):</b> {loc['total_trades']} tr | PnL ${loc['daily_realized_pnl_usd']:+.2f} | Move {loc['gross_favorable_move_usdt']:+.1f} USDT\n"
+            f"⚙️ <b>Engines:</b> SMC({sc['SMC_SCALP']['trades']}tr/${sc['SMC_SCALP']['net_pnl_usd']:+.1f}) • "
+            f"TRAP({sc['TRAP_SCALP']['trades']}tr/${sc['TRAP_SCALP']['net_pnl_usd']:+.1f}) • "
+            f"FIB({sc['FIB_SCALP']['trades']}tr/${sc['FIB_SCALP']['net_pnl_usd']:+.1f})"
+        )
+        kb = {"inline_keyboard": [[{"text": "🔄 Refresh Stats", "callback_data": "v7:metrics"}, {"text": "🏠 Menu", "callback_data": "v7:home"}]]}
+        return text, kb
+
+    def build_logs_view(self) -> tuple:
+        recent = self.logger.recent_lines[-10:]
+        body = "\n".join(f"• <code>{html.escape(x[-110:])}</code>" for x in recent) if recent else "No logs yet."
+        rejs = self.journal.rejected_history[-5:]
+        rej_txt = "\n".join(
+            f"• {r['strategy']} {r['direction']} ({r['score']}) -> {html.escape(str(r['reason'])[:60])}"
+            for r in reversed(rejs)
+        ) or "No rejected signals yet."
+        text = f"🧾 <b>RECENT v7 LOGS</b>\n{body}\n\n🚫 <b>LAST REJECTIONS</b>\n{rej_txt}"
+        kb = {"inline_keyboard": [[{"text": "🔄 Refresh Logs", "callback_data": "v7:logs"}, {"text": "🏠 Menu", "callback_data": "v7:home"}]]}
+        return text, kb
+
+    async def handle_tg_command(self, session: aiohttp.ClientSession, msg: dict):
+        text = (msg.get("text") or "").strip()
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        if not text or not chat_id:
+            return
+        if not self._is_authorized(chat_id):
+            await self.notify_v7_telegram(session, f"🔒 Private Tradeswim v7 Bot. Your Chat ID: <code>{chat_id}</code>", chat_id=chat_id)
+            return
+
+        cmd = text.split()[0].lower()
+        if cmd in ("/start", "/menu", "/help", "/status"):
+            txt, kb = self.build_menu_view()
+        elif cmd == "/radar":
+            txt, kb = self.build_radar_view()
+        elif cmd == "/live":
+            txt, kb = self.build_live_view()
+        elif cmd == "/metrics":
+            txt, kb = self.build_metrics_view()
+        else:
+            txt, kb = self.build_menu_view()
+        await self.notify_v7_telegram(session, txt, chat_id=chat_id, reply_markup=kb)
+
+    async def handle_tg_callback(self, session: aiohttp.ClientSession, cb: dict):
+        cb_id = cb["id"]
+        data = cb.get("data", "")
+        msg = cb.get("message", {})
+        chat_id = str(msg.get("chat", {}).get("id", ""))
+        msg_id = msg.get("message_id")
+
+        if not self._is_authorized(chat_id):
+            await self.tg_api(session, "answerCallbackQuery", {"callback_query_id": cb_id, "text": "🔒 Private bot"})
+            return
+
+        await self.tg_api(session, "answerCallbackQuery", {"callback_query_id": cb_id})
+        if data == "v7:radar":
+            txt, kb = self.build_radar_view()
+        elif data == "v7:live":
+            txt, kb = self.build_live_view()
+        elif data == "v7:metrics":
+            txt, kb = self.build_metrics_view()
+        elif data == "v7:logs":
+            txt, kb = self.build_logs_view()
+        else:
+            txt, kb = self.build_menu_view()
+        await self.tg_edit(session, chat_id, msg_id, txt, kb)
+
+    async def telegram_poll_loop(self, session: aiohttp.ClientSession):
+        if not V7_TELEGRAM_BOT_TOKEN:
+            self.logger.log("INFO", "TG_V7", "V7_TELEGRAM_BOT_TOKEN not set — Telegram UI disabled (Web Dashboard active).")
+            return
+        self.logger.log("INFO", "TG_V7", "Starting v7 Telegram command polling loop.")
+        while True:
+            try:
+                url = f"https://api.telegram.org/bot{V7_TELEGRAM_BOT_TOKEN}/getUpdates"
+                params = {
+                    "offset": self.last_update_id + 1,
+                    "timeout": 20,
+                    "allowed_updates": '["message","callback_query"]',
+                }
+                async with session.get(url, params=params, timeout=30) as resp:
+                    data = await resp.json()
+                for upd in data.get("result", []):
+                    self.last_update_id = upd["update_id"]
+                    if "callback_query" in upd:
+                        asyncio.create_task(self.handle_tg_callback(session, upd["callback_query"]))
+                    elif "message" in upd:
+                        asyncio.create_task(self.handle_tg_command(session, upd["message"]))
+            except Exception as e:
+                self.logger.log("WARN", "TG_V7", f"Poll warning: {e}")
+                await asyncio.sleep(3)
+
+    # ================= CORE 15s SCALPING SCANNER LOOP =================
 
     async def run_one_cycle(self, session: aiohttp.ClientSession):
         now_ts = time.time()
+        self.cycle_count += 1
         bundle = await self.data_mgr.fetch_mtf_bundle(session)
         freshness = validate_bundle_freshness(bundle["candles"], bundle["spread"])
         closed = freshness["closed_candles"]
 
-        # Handle exchange/feed disconnection while holding open positions
         if not freshness["fresh"] or not closed.get("1m"):
             self.logger.log("WARN", "DATA", f"Feed not fresh: {freshness['issues']}")
             if self.exec_mgr.open_positions:
@@ -106,7 +349,7 @@ class V7PaperBotController:
             closed["1h"], closed["15m"], closed["5m"], closed["1m"], bundle["spread"], now_ts=now_ts
         )
 
-        # 1. Monitor existing pending limit orders & open positions first
+        # 1. Monitor existing pending limit orders & open positions
         p_events = self.exec_mgr.process_pending_orders(live_px, closed["1m"], now_ts=now_ts)
         o_events = self.exec_mgr.manage_open_positions(
             live_price=live_px,
@@ -143,7 +386,6 @@ class V7PaperBotController:
 
         approved = coord["approved_signal"]
         if approved is not None and not self.exec_mgr.has_seen_signal(approved["signal_id"]):
-            # 4. Daily Risk Lock + 1% Equity Position Sizing
             allowed, daily_reason = self.daily_risk.can_open_new_trade(
                 self.exec_mgr.balance,
                 len(self.exec_mgr.open_positions),
@@ -192,6 +434,12 @@ class V7PaperBotController:
             },
             "updated_ts": int(now_ts),
         }
+        if self.cycle_count == 1 or self.cycle_count % 20 == 0:
+            self.logger.log(
+                "INFO",
+                "SCAN",
+                f"BTC=${live_px:,.2f} | Regime={mtf_ctx['market_regime']} | Gate={mtf_ctx['trading_allowed']} | Bal=${self.exec_mgr.balance:.2f} | Open={len(self.exec_mgr.open_positions)} | Pend={len(self.exec_mgr.pending_orders)}",
+            )
         self.journal.save_all(self.exec_mgr.export_state())
 
     async def _handle_exec_events(self, session: aiohttp.ClientSession, events: list):
@@ -291,6 +539,15 @@ th,td {{ border:1px solid #30363d; padding:6px; text-align:left; }}
 </body></html>"""
 
 
+async def scanner_loop(ctrl: V7PaperBotController, session: aiohttp.ClientSession):
+    while True:
+        try:
+            await ctrl.run_one_cycle(session)
+        except Exception as e:
+            ctrl.logger.log("ERROR", "LOOP", f"{type(e).__name__}: {e} | {traceback.format_exc()[-240:]}")
+        await asyncio.sleep(15)
+
+
 async def run_v7_paper_bot():
     ctrl = V7PaperBotController()
     app = web.Application()
@@ -337,19 +594,25 @@ async def run_v7_paper_bot():
     app.router.add_get("/journal.csv", h_csv)
     app.router.add_post("/emergency/clear", h_clear_emergency)
 
+    port = int(os.getenv("V7_PORT") or os.getenv("PORT") or V7_DASHBOARD_PORT)
     runner = web.AppRunner(app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", V7_DASHBOARD_PORT)
+    site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    ctrl.logger.log("INFO", "HTTP", f"Tradeswim {V7_VERSION} Dashboard listening on port {V7_DASHBOARD_PORT} (PAPER ONLY)")
+    ctrl.logger.log("INFO", "HTTP", f"Tradeswim {V7_VERSION} Dashboard listening on port {port} (PAPER ONLY)")
 
     async with aiohttp.ClientSession() as session:
-        while True:
-            try:
-                await ctrl.run_one_cycle(session)
-            except Exception as e:
-                ctrl.logger.log("ERROR", "LOOP", f"{type(e).__name__}: {e} | {traceback.format_exc()[-240:]}")
-            await asyncio.sleep(15)
+        await ctrl.register_v7_commands(session)
+        txt, kb = ctrl.build_menu_view()
+        await ctrl.notify_v7_telegram(
+            session,
+            f"🟢 <b>Tradeswim v7.0 Quick Scalper (PAPER ONLY) Online!</b>\n\n" + txt,
+            reply_markup=kb,
+        )
+        await asyncio.gather(
+            ctrl.telegram_poll_loop(session),
+            scanner_loop(ctrl, session),
+        )
 
 
 if __name__ == "__main__":
